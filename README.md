@@ -43,7 +43,7 @@ updates, but a fully locked firmware is preferred here.
 
 ## Boot chain
 
-<img src="docs/boot-chain.svg" alt="Boot chain" width="360">
+<img src="docs/boot-chain.svg" alt="Boot chain" width="810">
 
 Two independent mechanisms apply. Secure Boot decides whether a file may start. Approval
 decides whether the TPM releases its keys afterwards. They use separate keys and separate
