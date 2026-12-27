@@ -263,8 +263,11 @@ Outline only, not tested from scratch. Commands are in `firmware/README.md` and
 ## Limits
 
 - The root of trust is the flash chip. A chip rewritten with a programmer is not detected.
+- A discrete TPM can be reset by physical means with the case open; its measurements can 
+  then be replayed. This releases the disk secret and the TOTP seed (both useless without 
+  the disk passphrase) but not the approval or signing keys.
 - TPM sessions are not encrypted. Bus probing reveals the disk secret (useless without the
-  passphrase) and the codes. `coreboot/06` prevents resetting the TPM from software.
+  passphrase) and the codes.
 - The TOTP code is checked by the user.
 - Signing and approval run inside the installed system. An attacker with lasting root
   access can capture both passphrases at the next update, then sign and approve their own
