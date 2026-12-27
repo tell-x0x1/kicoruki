@@ -43,19 +43,24 @@ updates, but a fully locked firmware is preferred here.
 
 ## Boot chain
 
-<img src="docs/boot-chain.svg" alt="Boot chain" width="810">
-
 Two independent mechanisms apply. Secure Boot decides whether a file may start. Approval
 decides whether the TPM releases its keys afterwards. They use separate keys and separate
 passphrases.
 
+<img src="docs/boot-chain.svg" alt="Boot chain" width="810">
+
 In the initramfs the TPM is queried before the passphrase prompt. If the PCRs match an
-approved state, the TOTP code is shown and the disk secret is available. Otherwise the
-reason is shown and only the recovery key opens the disk.
+approved state, the TOTP code is shown and the disk secret is available. Otherwise, only 
+the recovery key opens the disk.
 
 Even though shim and GRUB are removed from the boot path, GRUB stays installed because
 Kicksecure defines its boot modes in `grub.cfg`; `kicoruki-build` reads the kernel command
 lines from there and builds one UKI per kernel and boot mode.
+
+## Architecture
+
+![Components](docs/architecture.svg)
+
 
 ## Flash layout
 
@@ -234,10 +239,6 @@ state is approved.
 The TOTP code is not redundant with the TPM-bound slot. It shows, before the passphrase is
 typed, that the initramfs was able to use the TPM-protected objects, which the TPM allows in
 an approved boot only. A modified initramfs can imitate the prompt but not the code.
-
-## Components
-
-![Components](docs/architecture.svg)
 
 ## First run
 

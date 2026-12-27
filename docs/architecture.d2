@@ -1,20 +1,193 @@
+# d2 --layout elk --pad 16 --elk-nodeNodeBetweenLayers 30 --elk-edgeNodeBetweenLayers 18 \
+#    --elk-padding '[top=38,left=20,bottom=20,right=20]' architecture.d2 architecture.svg
+
 direction: down
+
+vars: {
+  red: "#f85149"
+  blue: "#388bfd"
+  yellow: "#e3b341"
+}
 
 style.fill: "#0d1117"
 
 classes: {
+  # A box holds a bold title line and regular text lines, as invisible cells.
   box: {
+    label: ""
+    grid-columns: 1
+    vertical-gap: 14
+    horizontal-gap: 2
     style: {
       border-radius: 18
       fill: "#e6edf3"
       stroke: "#9aa4af"
       stroke-width: 2
-      font-color: "#0d1117"
     }
+  }
+  lines: {
+    label: ""
+    grid-columns: 1
+    grid-gap: 0
+    style: {
+      fill: transparent
+      stroke: transparent
+    }
+  }
+  title: {
+    height: 21
+    style: {
+      fill: transparent
+      stroke: transparent
+      font-color: "#0d1117"
+      bold: true
+    }
+  }
+  text: {
+    height: 21
+    style: {
+      fill: transparent
+      stroke: transparent
+      font-color: "#0d1117"
+      bold: false
+    }
+  }
+  tpm: {
+    width: 48
+    height: 30
+    style: {
+      border-radius: 0
+      fill: "#0d1117"
+      stroke: "#9aa4af"
+      stroke-width: 2
+      font-color: "#f0f6fc"
+      bold: true
+    }
+  }
+  # Legend cells: a sample on the left, its meaning on the right.
+  sample: {
+    label: ""
+    width: 21
+    height: 21
+    style.border-radius: 0
+  }
+  meaning: {
+    shape: text
+    style: {
+      font-color: "#f0f6fc"
+      font-size: 16
+    }
+  }
+  column: {
+    label: ""
+    grid-columns: 1
+    grid-gap: 6
+    style: {
+      fill: transparent
+      stroke: transparent
+    }
+  }
+  tpmkey: {
+    width: 40
+    height: 21
+    style.font-size: 12
+  }
+  dashed: {
+    label: ""
+    width: 40
+    height: 21
+    style: {
+      border-radius: 6
+      fill: transparent
+      stroke: "#f0f6fc"
+      stroke-width: 2
+      stroke-dash: 4
+    }
+  }
+  # Invisible: lets a colour sample stay square in the wider column.
+  keep: {
+    label: ""
+    grid-rows: 1
+    grid-gap: 0
+    style: {
+      fill: transparent
+      stroke: transparent
+    }
+  }
+  # A secret that works outside the chain: dark, with a dashed border.
+  bypass: {
+    style: {
+      fill: "#161b22"
+      stroke: "#f0f6fc"
+      stroke-width: 3
+      stroke-dash: 4
+    }
+  }
+  # Where the boot ends: larger, with a double border.
+  goal: {
+    vertical-gap: 22
+    horizontal-gap: 26
+    style: {
+      double-border: true
+      fill: "#ffffff"
+      stroke: "#f0f6fc"
+      stroke-width: 3
+    }
+  }
+  # A step that relies on a TPM secret: a square box with a black TPM cell at its right end.
+  tagged: {
+    label: ""
+    grid-rows: 1
+    grid-gap: 0
+    style: {
+      fill: transparent
+      stroke: transparent
+    }
+  }
+  square: {
+    style.border-radius: 0
+  }
+  signing: {
+    style: {
+      stroke: ${red}
+      stroke-width: 7
+    }
+  }
+  approval: {
+    style: {
+      stroke: ${blue}
+      stroke-width: 7
+    }
+  }
+  unlock: {
+    style: {
+      stroke: ${yellow}
+      stroke-width: 7
+    }
+  }
+  plain: {
+    style: {
+      fill: transparent
+      stroke: transparent
+    }
+  }
+  tie: {
+    style: {
+      stroke: "#57606a"
+      stroke-width: 1
+      stroke-dash: 3
+      font-color: "#a0a9b4"
+      font-size: 15
+    }
+  }
+  # Not part of every boot: dashed.
+  rare: {
+    style.stroke-dash: 4
   }
   group: {
     label.near: top-left
     style: {
+      font-size: 22
       fill: "#161b22"
       stroke: "#57606a"
       font-color: "#f0f6fc"
@@ -22,45 +195,247 @@ classes: {
   }
 }
 
-maintenance: "Maintenance (running system)" {
-  class: group
-  build: "kicoruki-build\none UKI per kernel and boot mode" {class: box}
-  sign: "kicoruki-sign\nTPM signing key + passphrase" {class: box}
-  approve: "kicoruki-approve\npredicts PCRs\nTPM approval key + passphrase" {class: box}
-  signed: "Signed systemd-boot and UKIs\non the EFI partition" {class: box}
-  slips: "Slips\nexpected PCRs + maximum counter value\non the EFI partition" {class: box}
-  build -> sign -> signed
-  build -> approve -> slips
-}
+grid-columns: 2
+horizontal-gap: 30
 
-firmware: "Firmware (SPI flash)" {
-  class: group
-  coreboot: "coreboot" {class: box}
-  edk2: "EDK2 payload\nSecure Boot db: signing certificate only" {class: box}
-  coreboot -> edk2
-}
-
-boot: "Boot" {
-  class: group
-  sdboot: "systemd-boot\nverified against db, measured into PCR 4" {class: box}
-  uki: "UKI: kernel, initramfs, command line\nverified against db, measured into PCR 4, 9 and 11" {class: box}
-  initramfs: "initramfs" {
-    class: group
-    style.fill: "#21262d"
-    switches: "kicoruki-switches\ndevice switch table" {class: box}
-    tpm: "kicoruki-tpm\nTPM: PCRs must match a slip" {class: box}
-    code: "kicoruki-code\nTOTP code" {class: box}
-    disk: "kicoruki-disk\ndisk secret + passphrase" {class: box}
-    tpm -> code
-    tpm -> disk
+main: "" {
+  class: plain
+  maintenance: "Maintenance (in Kicksecure, only after an update)" {
+    class: [group; rare]
+    build: {
+      class: box
+      l: {
+        class: lines
+        n: "kicoruki-build" {class: title}
+        t: "one UKI per kernel and boot mode" {class: text}
+      }
+    }
+    approve: {
+      class: tagged
+      b: {
+        class: [box; square; approval]
+        l: {
+          class: lines
+          n: "kicoruki-approve" {class: title}
+          t: "predicts PCRs, authenticates boot state" {class: text}
+        }
+      }
+      k: "TPM" {class: [tpm; approval]}
+    }
+    sign: {
+      class: tagged
+      b: {
+        class: [box; square; signing]
+        l: {
+          class: lines
+          n: "kicoruki-sign" {class: title}
+          t: "authenticates boot files" {class: text}
+        }
+      }
+      k: "TPM" {class: [tpm; signing]}
+    }
+    build -> approve
+    build -> sign
   }
-  sdboot -> uki
-  uki -> initramfs.switches
-  uki -> initramfs.tpm
+  efi: "EFI partition" {
+    class: group
+    slips: {
+      class: box
+      l: {
+        class: lines
+        n: "Slips" {class: title}
+        t: "expected PCRs + maximum counter value" {class: text}
+      }
+    }
+    signed: {
+      class: box
+      l: {
+        class: lines
+        n: "Signed systemd-boot and UKIs" {class: title; height: 26}
+      }
+    }
+  }
+  boot: "Boot" {
+    class: group
+    sdboot: {
+      class: box
+      l: {
+        class: lines
+        n: "systemd-boot" {class: title}
+        t: "verified against db, measured into PCR 4" {class: text}
+      }
+    }
+    uki: {
+      class: box
+      l: {
+        class: lines
+        n: "UKI: kernel, initramfs, command line" {class: title}
+        t: "verified against db, measured into PCR 4, 9 and 11" {class: text}
+      }
+    }
+    initramfs: "initramfs" {
+      class: group
+      style.fill: "#21262d"
+      tpm: {
+        class: box
+        l: {
+          class: lines
+          n: "kicoruki-tpm" {class: title}
+          t: "TPM: PCRs must match a slip" {class: text}
+        }
+      }
+      switches: {
+        class: box
+        l: {
+          class: lines
+          n: "kicoruki-switches" {class: title}
+          t: "device switch table" {class: text}
+        }
+      }
+      # One row, so that the arrow from code to disk does not add a row of its own.
+      prompt: "" {
+        class: plain
+        grid-rows: 1
+        vertical-gap: 0
+        horizontal-gap: 44
+        code: {
+          class: tagged
+          b: {
+            class: [box; square]
+            l: {
+              class: lines
+              n: "kicoruki-code" {class: title}
+              t: "shows a TOTP code" {class: text}
+            }
+          }
+          k: "TPM" {class: tpm}
+        }
+        disk: {
+          class: tagged
+          b: {
+            class: [box; square; unlock]
+            l: {
+              class: lines
+              n: "kicoruki-disk" {class: title}
+              t: "unlocks the encrypted disk" {class: text}
+            }
+          }
+          k: "TPM" {class: [tpm; unlock]}
+        }
+        code -> disk
+      }
+      tpm -> prompt
+      tpm -> prompt
+    }
+    sdboot -> uki
+    uki -> initramfs.tpm
+    uki -> initramfs.switches
+  }
+  maintenance.approve -> efi.slips: {class: rare}
+  maintenance.sign -> efi.signed: {class: rare}
+  efi.slips -> boot.initramfs.tpm
+  efi.signed -> boot.sdboot
 }
 
-firmware.edk2 -> boot.sdboot
-maintenance.signed -> boot.sdboot
-maintenance.slips -> boot.initramfs.tpm
+side: "" {
+  class: plain
+  grid-columns: 1
+  grid-gap: 0
+  # Invisible: sets how far down the legend starts.
+  lift: "" {class: plain; height: 8}
+  # A coloured border marks a step that needs that passphrase.
+  # Invisible: keeps the legend at its own width inside the wider column.
+  fit: "" {
+    class: plain
+    grid-rows: 1
+    grid-gap: 0
+    legend: "Legend" {
+      class: group
+      grid-rows: 1
+      grid-gap: 0
+      sample: {
+        class: column
+        s: {class: keep; c: {class: sample; style.fill: ${red}; style.stroke: ${red}}}
+        a: {class: keep; c: {class: sample; style.fill: ${blue}; style.stroke: ${blue}}}
+        d: {class: keep; c: {class: sample; style.fill: ${yellow}; style.stroke: ${yellow}}}
+        k: "TPM" {class: [tpm; tpmkey]}
+        x: {class: dashed}
+      }
+      meaning: {
+        class: column
+        s: "protected by signing passphrase" {class: meaning}
+        a: "protected by approval passphrase" {class: meaning}
+        d: "protected by disk passphrase" {class: meaning}
+        k: "owns a secret bound to TPM" {class: meaning}
+        x: "not part of a normal boot" {class: meaning}
+      }
+    }
+  }
+  # Invisible: the heights put EDK2 level with systemd-boot, so the arrow is straight.
+  # Between them, the corner of the "same key pair" line: level with kicoruki-sign, above the db box.
+  gap: "" {class: plain; height: 29}
+  turn: "" {
+    class: plain
+    grid-rows: 1
+    grid-gap: 0
+    f: "" {class: plain; width: 255; height: 2}
+    p: "" {class: plain; width: 2; height: 2}
+  }
+  gapb: "" {class: plain; height: 176}
+  firmware: "Firmware (SPI flash)" {
+    class: group
+    coreboot: {
+      class: box
+      l: {
+        class: lines
+        n: "coreboot" {class: title; width: 140; height: 42}
+      }
+    }
+    db: {
+      class: box
+      l: {
+        class: lines
+        n: "Secure Boot db" {class: title; width: 140}
+        t: "single cert" {class: text}
+      }
+    }
+    edk2: {
+      class: box
+      l: {
+        class: lines
+        n: "EDK2 payload" {class: title; height: 26}
+      }
+    }
+    coreboot -> edk2
+    db -> edk2
+  }
+  # Invisible: its height puts Kicksecure level with kicoruki-disk, so the arrow is straight.
+  gap2: "" {class: plain; height: 106}
+  exit: "" {
+    class: plain
+    recovery: {
+      class: [box; bypass]
+      l: {
+        class: lines
+        n: "Recovery key" {class: title; style.font-color: "#f0f6fc"}
+        t: "ultimate secret: opens the disk alone,\nno TPM, no approval" {class: text; height: 37; style.font-color: "#f0f6fc"}
+      }
+    }
+    os: {
+      class: [box; goal]
+      l: {
+        class: lines
+        n: "Kicksecure" {class: title; height: 30; style.font-size: 24}
+        t: "running system" {class: text}
+      }
+    }
+    recovery -> os
+  }
+}
+
+side.firmware.edk2 -> main.boot.sdboot
+main.maintenance.sign -- side.turn.p: "same TPM-bound key pair" {class: tie}
+side.turn.p -- side.firmware.db: {class: tie}
+main.boot.initramfs.prompt.disk -> side.exit.os
 
 (** -> **)[*].style.stroke: "#c9d1d9"
