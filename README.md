@@ -43,7 +43,7 @@ updates, but a fully locked firmware is preferred here.
 
 ## Boot chain
 
-![Boot chain](docs/boot-chain.svg)
+<img src="docs/boot-chain.svg" alt="Boot chain" width="360">
 
 In the initramfs the TPM is queried before the passphrase prompt. If the PCRs match an
 approved state, the TOTP code is shown and the disk secret is available. Otherwise the
