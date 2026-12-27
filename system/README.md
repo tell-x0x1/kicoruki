@@ -1,6 +1,6 @@
 # System
 
-Tools for Kicksecure T480s that runs patched coreboot from `firmware/`.
+Tools for Kicksecure 18 (Debian 13) T480s that runs patched coreboot from `firmware/`.
 
 | Folder | What it does | Settings |
 |---|---|---|
