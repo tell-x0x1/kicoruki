@@ -1,0 +1,20 @@
+[Unit]
+Description=Show device switch state before disk unlock
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+After=systemd-udev-trigger.service systemd-modules-load.service
+Wants=cryptsetup-pre.target
+Before=cryptsetup-pre.target
+# stopped when the initramfs hands over, which gives the screen back (ExecStop)
+Conflicts=initrd-switch-root.target shutdown.target
+Before=initrd-switch-root.target shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/kicoruki-switches
+ExecStop=/usr/bin/kicoruki-switches --unpin
+TimeoutStartSec=45
+
+[Install]
+WantedBy=initrd.target

@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kicoruki <kicoruki@localhost>
+Date: Fri, 25 Dec 2026 22:30:00 +0000
+Subject: [PATCH] mb/lenovo/sklkbl_thinkpad: Make the T480s Bluetooth switch
+ cut the USB port
+
+The "Bluetooth" entry on the Devices setup page is the EC's option. It
+clears the EC bit that powers a separate Bluetooth card. The T480s has
+no such card: Bluetooth is part of the M.2 WLAN card and is connected
+through USB2 port 7, so with the option off the OS still saw a working
+Bluetooth controller.
+
+Disable that USB port as well when the option is off, like the other
+internal USB devices, and log it as "Devices: Bluetooth disabled".
+WLAN is on PCIe and is not affected.
+---
+ .../lenovo/sklkbl_thinkpad/variants/t480s/devices.c        | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480s/devices.c b/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480s/devices.c
+index 697ec2879a..9a86133ded 100644
+--- a/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480s/devices.c
++++ b/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480s/devices.c
+@@ -38,6 +38,13 @@ static const struct usb_switch usb_switches[] = {
+ 	{ "webcam",		"webcam",		 7, -1 },
+ 	{ "fingerprint",	"fingerprint reader",	 8, -1 },
+ 	{ "card_reader",	"SD card reader",	-1,  2 },
++	/*
++	 * "bluetooth" is the EC's option. The EC only switches the power of a
++	 * separate Bluetooth card, which this board does not have: Bluetooth
++	 * is part of the M.2 WLAN card and stays on. Disable the card's USB
++	 * port as well, so the OS does not see it.
++	 */
++	{ "bluetooth",		"Bluetooth",		 6, -1 },
+ };
+ 
+ static void disable_pch_function(pci_devfn_t devfn, const char *name)

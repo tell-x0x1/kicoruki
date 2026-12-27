@@ -1,0 +1,15 @@
+[Unit]
+Description=Boot code from the TPM (refresh)
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+After=kicoruki-code-first.service
+Conflicts=initrd-switch-root.target shutdown.target
+Before=initrd-switch-root.target shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/kicoruki-code-show refresh
+ExecStopPost=/usr/bin/kicoruki-code-show cleanup
+
+[Install]
+WantedBy=initrd.target

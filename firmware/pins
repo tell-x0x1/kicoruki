@@ -1,0 +1,5 @@
+# Upstream versions the patches sit on
+CB_URL=${CB_URL:-https://review.coreboot.org/coreboot.git}
+CB_PIN=a0a65a88f046c9f31845c4e8458d27d69d4db50d
+EDK2_URL=${EDK2_URL:-https://github.com/mrchromebox/edk2}
+EDK2_PIN=7b08bcafb3e46df1a8164780efc3c687512eff88     # same as in defconfig

@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""kicoruki-disk: the disk opens only with the passphrase and this TPM in an approved boot.
+
+The TPM holds a random secret and releases it only under a slip. What is typed at the disk
+prompt is mixed with that secret, and the mix opens the daily slot. A recovery key in its
+own slot opens the disk without the TPM.
+
+Usage (as root, in a persistent sysmaint session):
+  kicoruki-disk recovery-key   make a recovery key, show it once, add it to the disk
+  kicoruki-disk setup          make the TPM secret, choose the daily passphrase, add its slot
+  kicoruki-disk status         what is set up, and how this boot opened the disk
+  kicoruki-disk finish         end of the trial: remove every other passphrase slot
+  kicoruki-disk remove         undo setup: remove the daily slot and the TPM secret
+
+Order: recovery-key, setup, rebuild and approve (dracut, kicoruki-build), boot a few times,
+then finish. Until finish, the earlier passphrase still works.
+"""
+import getpass
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+
+DIR = os.environ.get("KICORUKI_DISK_DIR", "/etc/kicoruki/disk")                   # disk.pub disk.priv config recovery-slot
+APPROVAL = os.environ.get("KICORUKI_DISK_APPROVAL_DIR", "/etc/kicoruki/approve")     # public files of the approval scope
+RUN = os.environ.get("KICORUKI_DISK_RUN", "/run/kicoruki/disk")                   # written by the unlock step at boot
+os.environ.setdefault("TPM2TOOLS_TCTI", "device:/dev/tpmrm0")
+
+LETTERS = "bcdefghijklnrtuv"        # 16 letters that sit on the same keys on common layouts: 4 bits each
+KEY_LETTERS = 40                    # 160 bits
+PARENT_ATTRS = "restricted|decrypt|fixedtpm|fixedparent|sensitivedataorigin|userwithauth|noda"
+FLAGS = {"discards": "--allow-discards", "same_cpu_crypt": "--perf-same_cpu_crypt",
+         "submit_from_crypt_cpus": "--perf-submit_from_crypt_cpus",
+         "no_read_workqueue": "--perf-no_read_workqueue", "no_write_workqueue": "--perf-no_write_workqueue"}
+MIN_PASSPHRASE = 8
+
+
+def say(msg):
+    print("kicoruki-disk: " + msg)
+
+
+def fail(msg):
+    print("kicoruki-disk: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def run(cmd, data=None, fds=None):
+    """Run a command. fds: {placeholder: bytes} handed over through pipes, never files."""
+    keep = []
+    try:
+        for name, content in (fds or {}).items():
+            r, w = os.pipe()
+            os.write(w, content)
+            os.close(w)
+            keep.append(r)
+            cmd = [c.replace(name, f"/dev/fd/{r}") for c in cmd]
+        return subprocess.run(cmd, input=data, capture_output=True, pass_fds=keep)
+    except FileNotFoundError:
+        fail(f"missing command: {cmd[0]}")
+    finally:
+        for r in keep:
+            os.close(r)
+
+
+def tpm(cmd, data=None):
+    if os.environ.get("KICORUKI_DISK_FLUSH"):      # only for a TPM without a resource manager (software TPM in a test rig)
+        subprocess.run(["tpm2_flushcontext", "-t"], capture_output=True)
+    return run(cmd, data=data)
+
+
+def last_line(result):
+    text = (result.stderr or b"").decode(errors="replace").strip().splitlines()
+    return text[-1] if text else f"exit status {result.returncode}"
+
+
+def ask_hidden(prompt):
+    """One line, not shown. From the terminal if there is one, else from standard input."""
+    if sys.stdin.isatty():
+        text = getpass.getpass(prompt)
+    else:
+        text = sys.stdin.readline().rstrip("\n")
+    return text.encode("utf-8", "surrogateescape")
+
+
+def ask(prompt):
+    if sys.stdin.isatty():
+        return input(prompt)
+    return sys.stdin.readline().rstrip("\n")
+
+
+# ------------------------------------------------------------------ the disk
+def find_disk():
+    """(LUKS device, mapping name, options for opening it), of the disk the system runs from."""
+    device, name = os.environ.get("KICORUKI_DISK_DEVICE"), os.environ.get("KICORUKI_DISK_NAME")
+    if device and name:
+        return device, name, os.environ.get("KICORUKI_DISK_OPTIONS", "").split()
+    r = run(["findmnt", "-v", "-no", "FSTYPE,SOURCE", "/"])
+    fstype, _, source = r.stdout.decode().strip().partition(" ")
+    if r.returncode or not source:
+        fail("cannot find out what the system runs from")
+    if fstype == "overlay":
+        fail("live mode: nothing would be kept. Run this in a persistent sysmaint session.")
+    r = run(["lsblk", "-s", "-n", "-r", "-o", "NAME,TYPE,PATH", source.strip()])
+    rows = [line.split() for line in r.stdout.decode().splitlines()]
+    for i, row in enumerate(rows):
+        if len(row) == 3 and row[1] == "crypt" and i + 1 < len(rows):
+            name, device = row[0], rows[i + 1][2]
+            break
+    else:
+        fail(f"{source.strip()} is not on an encrypted disk")
+    r = run(["cryptsetup", "status", name])
+    options = []
+    for line in r.stdout.decode().splitlines():
+        if line.strip().startswith("flags:"):
+            for flag in line.split(":", 1)[1].split():
+                if flag not in FLAGS:
+                    fail(f"the disk is open with the option '{flag}', which this tool does not know. Nothing was changed.")
+                options.append(FLAGS[flag])
+    return device, name, options
+
+
+def slots(device):
+    """Numbers of the passphrase slots in use."""
+    r = run(["cryptsetup", "luksDump", "--dump-json-metadata", device])
+    if r.returncode:
+        fail(f"cannot read the header of {device}: {last_line(r)} (is it LUKS2?)")
+    return sorted(int(n) for n in json.loads(r.stdout)["keyslots"])
+
+
+def opens(device, key, slot=None):
+    """Does this key open the disk (the given slot, or any)? Nothing is opened."""
+    cmd = ["cryptsetup", "open", "--test-passphrase", "--key-file", "-", device]
+    if slot is not None:
+        cmd[2:2] = ["--key-slot", str(slot)]
+    return run(cmd, data=key).returncode == 0
+
+
+def add_slot(device, existing, new):
+    """Add a slot for the key 'new', allowed by the key 'existing'. Returns its number."""
+    used = slots(device)
+    slot = next(n for n in range(32) if n not in used)
+    # KICORUKI_DISK_SLOT_OPTIONS: only for a test rig (a cheap slot in an emulator)
+    r = run(["cryptsetup", "luksAddKey", "--key-file", "@OLD@", "--new-key-slot", str(slot),
+             *os.environ.get("KICORUKI_DISK_SLOT_OPTIONS", "").split(), device, "@NEW@"],
+            fds={"@OLD@": existing, "@NEW@": new})
+    if r.returncode:
+        fail(f"the disk did not take the new slot: {last_line(r)}. Nothing was changed.")
+    if not opens(device, new, slot):
+        run(["cryptsetup", "luksKillSlot", "--key-file", "@OLD@", device, str(slot)], fds={"@OLD@": existing})
+        fail("the new slot does not open with its own key. It was removed again; nothing else was changed.")
+    return slot
+
+
+def kill_slot(device, slot, allowed_by):
+    r = run(["cryptsetup", "luksKillSlot", "--key-file", "@KEY@", device, str(slot)], fds={"@KEY@": allowed_by})
+    if r.returncode:
+        fail(f"cannot remove slot {slot}: {last_line(r)}")
+
+
+def which_opens(device, typed, among=None):
+    """The typed text as it opens the disk: as typed, or without spaces (a recovery key
+    read from paper in groups). None if neither does. 'among': only these slots count."""
+    for key in dict.fromkeys((typed, b"".join(typed.split()))):
+        if key and (opens(device, key) if among is None else any(opens(device, key, n) for n in among)):
+            return key
+    return None
+
+
+def ask_existing(device, purpose):
+    """A passphrase or recovery key that opens the disk now, to allow a change."""
+    for _ in range(3):
+        key = which_opens(device, ask_hidden(f"A passphrase or recovery key that opens the disk now, to {purpose}: "))
+        if key:
+            return key
+        print("kicoruki-disk: that does not open the disk")
+    fail("no valid passphrase. Nothing was changed.")
+
+
+# ------------------------------------------------------------------ small state files
+def read_number(name):
+    try:
+        with open(os.path.join(DIR, name)) as f:
+            return int(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def read_config():
+    try:
+        with open(os.path.join(DIR, "config")) as f:
+            return dict(line.rstrip("\n").split(" ", 1) for line in f if " " in line)
+    except OSError:
+        return None
+
+
+def write_file(name, text):
+    os.makedirs(DIR, mode=0o700, exist_ok=True)
+    tmp = os.path.join(DIR, "." + name + ".new")
+    with open(tmp, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, os.path.join(DIR, name))
+
+
+def need_root():
+    if os.geteuid() != 0 and "KICORUKI_DISK_DIR" not in os.environ:
+        fail("run as root")
+
+
+# ------------------------------------------------------------------ recovery-key
+def grouped(key):
+    return " ".join(key[i:i + 4] for i in range(0, len(key), 4))
+
+
+def cmd_recovery_key():
+    need_root()
+    device, _, _ = find_disk()
+    old = read_number("recovery-slot")
+    if old is not None and old not in slots(device):
+        old = None
+    existing = ask_existing(device, "add the recovery key")
+    key = "".join(secrets.choice(LETTERS) for _ in range(KEY_LETTERS))
+    print()
+    print("Recovery key. Write it on paper now, twice. It is shown only this once and stored nowhere.")
+    print()
+    print("    " + grouped(key))
+    print()
+    print(f"{KEY_LETTERS} lowercase letters. At the disk prompt you type them in one run, without spaces.")
+    print("It opens the disk without the TPM, so keep the paper away from the laptop.")
+    print()
+    for _ in range(3):
+        typed = "".join(ask("Type it back from your paper (spaces are ignored): ").split())
+        if typed == key:
+            break
+        print("kicoruki-disk: that differs from the key above. Compare your paper with the screen.")
+    else:
+        fail("not confirmed. Nothing was changed; this key was not added.")
+    slot = add_slot(device, existing, key.encode())
+    write_file("recovery-slot", f"{slot}\n")
+    if old is not None and old != slot:
+        kill_slot(device, old, key.encode())
+        say(f"the earlier recovery key (slot {old}) is removed")
+    if sys.stdout.isatty():
+        sys.stdout.write("\033[3J\033[H\033[2J")        # take the key off the screen and out of the scroll-back
+        sys.stdout.flush()
+    say(f"the recovery key is in slot {slot} and was checked against the disk.")
+    say("the key was cleared from this window; close the window as well, in case it keeps a history.")
+    say("make a new backup of the disk header when you are done.")
+
+
+# ------------------------------------------------------------------ setup
+def cmd_setup():
+    need_root()
+    for name in ("authorize.policy", "key.pub", "key.priv", "nv-index"):
+        if not os.path.exists(os.path.join(APPROVAL, name)):
+            fail(f"{APPROVAL}/{name} is missing: boot approval (kicoruki-approve) must be set up first.")
+    device, name, options = find_disk()
+    recovery = read_number("recovery-slot")
+    if recovery is None or recovery not in slots(device):
+        fail("there is no recovery key yet. Run 'kicoruki-disk recovery-key' first.")
+    r = run(["cryptsetup", "luksUUID", device])
+    uuid = r.stdout.decode().strip()
+    if r.returncode or not uuid:
+        fail(f"cannot read the UUID of {device}")
+
+    existing = ask_existing(device, "add the daily slot")
+    print("Choose the daily passphrase. It opens the disk only together with this TPM in an approved boot.")
+    print("Use a new one, not the passphrase the disk has had so far.")
+    new = ask_hidden("New daily passphrase: ")
+    if len(new) < MIN_PASSPHRASE:
+        fail(f"too short (at least {MIN_PASSPHRASE} characters). Nothing was changed.")
+    if new == existing or opens(device, new):
+        fail("that already opens the disk by itself. Choose a new one. Nothing was changed.")
+    if ask_hidden("Repeat:               ") != new:
+        fail("the two entries differ. Nothing was changed.")
+
+    work = tempfile.mkdtemp(prefix="kicoruki-disk.", dir="/run" if os.path.isdir("/run") else None)
+    secret = bytearray(secrets.token_bytes(32))
+    try:
+        say("creating the secret in the TPM")
+        r = tpm(["tpm2_createprimary", "-Q", "-C", "o", "-G", "ecc256:aes128cfb", "-a", PARENT_ATTRS, "-c", work + "/prim.ctx"])
+        if r.returncode:
+            fail(f"the TPM does not create the storage parent: {last_line(r)}. Nothing was changed.")
+        # no password and no "userwithauth": the secret comes out under an approved boot only
+        r = tpm(["tpm2_create", "-Q", "-C", work + "/prim.ctx", "-i", "-", "-L", os.path.join(APPROVAL, "authorize.policy"),
+                 "-a", "fixedtpm|fixedparent|noda", "-u", work + "/disk.pub", "-r", work + "/disk.priv"], data=bytes(secret))
+        if r.returncode:
+            fail(f"the TPM does not take the secret: {last_line(r)}. Nothing was changed.")
+        r = tpm(["tpm2_load", "-Q", "-C", work + "/prim.ctx", "-u", work + "/disk.pub", "-r", work + "/disk.priv", "-c", work + "/disk.ctx"])
+        if r.returncode:
+            fail(f"the TPM does not load the new blob: {last_line(r)}. Nothing was changed.")
+
+        mixed = hmac.new(bytes(secret), new, hashlib.sha256).hexdigest().encode()
+        say("adding the daily slot to the disk (this takes a few seconds)")
+        slot = add_slot(device, existing, mixed)
+
+        os.makedirs(DIR, mode=0o700, exist_ok=True)
+        for blob in ("disk.pub", "disk.priv"):
+            shutil.copyfile(os.path.join(work, blob), os.path.join(DIR, "." + blob + ".new"))
+            os.chmod(os.path.join(DIR, "." + blob + ".new"), 0o600)
+            os.replace(os.path.join(DIR, "." + blob + ".new"), os.path.join(DIR, blob))
+        write_file("config", f"format 1\ndevice-uuid {uuid}\nname {name}\ndaily-slot {slot}\nopen-options {' '.join(options)}\n")
+    finally:
+        for i in range(len(secret)):
+            secret[i] = 0
+        shutil.rmtree(work, ignore_errors=True)
+
+    others = [n for n in slots(device) if n not in (slot, recovery)]
+    say(f"done. Daily slot {slot}, recovery key in slot {recovery}; the blob is in {DIR} (useless without this TPM).")
+    print()
+    print("Next:")
+    print("  1. Rebuild the boot image so it holds the new blob:   sudo dracut -f --regenerate-all")
+    print("  2. Approve it:                                        sudo kicoruki-build")
+    print("  3. Reboot and type the NEW daily passphrase at the disk prompt.")
+    if others:
+        print(f"Until 'kicoruki-disk finish', slot(s) {', '.join(map(str, others))} still open the disk with the earlier passphrase.")
+
+
+# ------------------------------------------------------------------ status
+def how_opened():
+    """How the boot step opened the disk: ("tpm" or "plain", slot number), or ("", None)."""
+    try:
+        with open(os.path.join(RUN, "opened")) as f:
+            way, slot = f.read().split()
+            return way, int(slot)
+    except (OSError, ValueError):
+        return "", None
+
+
+def cmd_status():
+    need_root()
+    config = read_config()
+    device, name, _ = find_disk()
+    used = slots(device)
+    recovery = read_number("recovery-slot")
+    daily = int(config["daily-slot"]) if config and config.get("daily-slot", "").isdigit() else None
+    say(f"disk {device}, opened as {name}")
+    say("recovery key: " + (f"slot {recovery}" if recovery in used else "NONE (run 'kicoruki-disk recovery-key')"))
+    say("daily slot (passphrase + TPM): " + (f"slot {daily}" if daily in used else "NONE (run 'kicoruki-disk setup')"))
+    others = [n for n in used if n not in (daily, recovery)]
+    if others:
+        say(f"other slots, opening with a passphrase alone: {', '.join(map(str, others))}")
+    else:
+        say("no other slots: a passphrase alone does not open the disk")
+    way, slot = how_opened()
+    say("this boot: " + {"tpm": f"opened with the daily passphrase and the TPM (slot {slot})",
+                         "plain": f"opened with a recovery key or a passphrase alone (slot {slot})"}
+        .get(way, "not opened by the kicoruki-disk boot step"))
+    return 0 if daily in used and recovery in used else 1
+
+
+# ------------------------------------------------------------------ finish
+def cmd_finish():
+    need_root()
+    config = read_config()
+    device, _, _ = find_disk()
+    used = slots(device)
+    recovery = read_number("recovery-slot")
+    if not config or not config.get("daily-slot", "").isdigit() or int(config["daily-slot"]) not in used:
+        fail("there is no daily slot. Run 'kicoruki-disk setup' first.")
+    daily = int(config["daily-slot"])
+    if recovery not in used:
+        fail("there is no recovery key. Run 'kicoruki-disk recovery-key' first.")
+    others = [n for n in used if n not in (daily, recovery)]
+    if not others:
+        say("nothing to remove: only the daily slot and the recovery key exist.")
+        return 0
+    if how_opened() != ("tpm", daily):
+        fail("this boot was not opened with the daily passphrase and the TPM, so that way is not proven yet.\n"
+             "          Reboot, type the daily passphrase at the disk prompt, and run this again. Nothing was changed.")
+    print(f"This removes slot(s) {', '.join(map(str, others))}. Afterwards the disk opens only with")
+    print("  - the daily passphrase, in an approved boot on this TPM, or")
+    print("  - the recovery key.")
+    print("Prove that your paper copy works before the other ways are removed.")
+    key = which_opens(device, ask_hidden("Recovery key from your paper (spaces are ignored): "), among=[recovery])
+    if not key:
+        fail("that is not the recovery key. Nothing was changed.")
+    for n in others:
+        kill_slot(device, n, key)
+        say(f"removed slot {n}")
+    say("done. Make a new backup of the disk header now and destroy the earlier backups:")
+    say("an earlier backup together with the earlier passphrase still opens the disk until it is re-encrypted.")
+    return 0
+
+
+# ------------------------------------------------------------------ remove
+def cmd_remove():
+    need_root()
+    config = read_config()
+    device, _, _ = find_disk()
+    used = slots(device)
+    daily = int(config["daily-slot"]) if config and config.get("daily-slot", "").isdigit() else None
+    if daily in used:
+        print(f"This removes the daily slot {daily} and the TPM secret. The recovery key and other slots stay.")
+        key = which_opens(device, ask_hidden("Recovery key, or another passphrase that opens the disk by itself: "),
+                          among=[n for n in used if n != daily])
+        if not key:
+            fail("that does not open the disk by itself. Nothing was changed.")
+        kill_slot(device, daily, key)
+        say(f"removed the daily slot {daily}")
+    for name in ("disk.pub", "disk.priv", "config"):
+        try:
+            os.unlink(os.path.join(DIR, name))
+        except FileNotFoundError:
+            pass
+    say(f"removed the TPM secret's blob from {DIR}. Rebuild and approve the boot image (dracut -f --regenerate-all, kicoruki-build).")
+    left = slots(device)
+    if left == [read_number("recovery-slot")]:
+        say("only the recovery key opens the disk now. Add a passphrase with:  cryptsetup luksAddKey " + device)
+    else:
+        say(f"the disk opens with slot(s) {', '.join(map(str, left))}, at the standard prompt.")
+    return 0
+
+
+def main():
+    commands = {"recovery-key": cmd_recovery_key, "setup": cmd_setup, "status": cmd_status,
+                "finish": cmd_finish, "remove": cmd_remove}
+    if len(sys.argv) != 2 or sys.argv[1] not in commands:
+        print("usage: kicoruki-disk recovery-key | setup | status | finish | remove", file=sys.stderr)
+        return 1
+    return commands[sys.argv[1]]() or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

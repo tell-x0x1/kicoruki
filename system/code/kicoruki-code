@@ -1,0 +1,156 @@
+#!/bin/bash
+# kicoruki-code: the boot code, a TOTP code that only an approved boot can show.
+#
+# The TOTP secret is a key in the TPM that works only under a slip (kicoruki-approve).
+# The phone holds the same secret, so a matching code means: this TPM, in an approved boot.
+#
+# Usage (as root, in a sysmaint session):
+#   kicoruki-code setup [--show-secret]   create the code key, show the QR code for the phone
+#   kicoruki-code status                  show what exists
+#   kicoruki-code remove                  delete the code key (the phone entry becomes useless)
+#
+# Needs the approval key (kicoruki-approve setup), not its passphrase. The code appears
+# once the boot images are rebuilt and approved (dracut -f --regenerate-all, kicoruki-build).
+set -u
+umask 077
+
+DIR=${KICORUKI_CODE_DIR:-/etc/kicoruki/code}                    # totp.pub totp.priv
+APPROVE=${KICORUKI_CODE_APPROVAL_DIR:-/etc/kicoruki/approve}    # public files of the approval scope
+LABEL=${KICORUKI_CODE_LABEL:-T480s boot}
+: "${TPM2TOOLS_TCTI:=device:/dev/tpmrm0}"; export TPM2TOOLS_TCTI
+
+# Only for a TPM without a resource manager (software TPM in a test rig)
+t() { [ -n "${KICORUKI_CODE_FLUSH:-}" ] && tpm2_flushcontext -t >/dev/null 2>&1; "$@"; }
+
+say() { echo "kicoruki-code: $*"; }
+die() { echo "kicoruki-code: ERROR: $*" >&2; exit 1; }
+hex() { od -An -tx1 -v "$1" | tr -d ' \n'; }
+be64() { printf '%016x' "$1" | sed 's/../\\x&/g' | { read -r e; printf '%b' "$e"; }; }
+
+need() {
+  local c
+  for c in "$@"; do command -v "$c" >/dev/null || die "missing command: $c"; done
+}
+
+W=""            # work directory on tmpfs
+cleanup() {
+  local s
+  if [ -n "$W" ] && [ -d "$W" ]; then
+    for s in "$W"/totp.key "$W"/totp.b32; do
+      [ -f "$s" ] && { head -c "$(stat -c %s "$s")" /dev/zero >"$s"; }
+    done
+    cd / && rm -rf "$W"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+workdir() {
+  W=$(mktemp -d /run/kicoruki-code.XXXXXX) || die "cannot create a work directory in /run"
+  cd "$W" || die "cannot enter $W"
+}
+
+ask() {          # prompt -> REPLY
+  if [ -t 0 ]; then IFS= read -r -p "$1" REPLY || return 1; else IFS= read -r REPLY || return 1; fi
+}
+
+# The storage parent is exempt from the TPM's lockout (noda), like every key below it.
+PARENT_ATTRS="restricted|decrypt|fixedtpm|fixedparent|sensitivedataorigin|userwithauth|noda"
+load_parent() { t tpm2_createprimary -Q -C o -G ecc256:aes128cfb -a "$PARENT_ATTRS" -c prim.ctx; }
+
+truncate_code() {   # 40 hex digits of HMAC-SHA1 -> 6-digit code (RFC 4226)
+  local m=$1 o; o=$(( 16#${m:39:1} * 2 )); printf '%06d\n' $(( (16#${m:o:8} & 0x7fffffff) % 1000000 ))
+}
+
+# ------------------------------------------------------------------ setup
+cmd_setup() {
+  local show_secret=0 a
+  for a in "$@"; do
+    case $a in --show-secret) show_secret=1 ;; *) die "unknown option for setup: $a" ;; esac
+  done
+  need tpm2_createprimary tpm2_load tpm2_import tpm2_flushcontext tpm2_getrandom openssl od base32 qrencode
+  [ "$(id -u)" = 0 ] || die "run as root"
+  [ "$(findmnt -no FSTYPE / 2>/dev/null)" != overlay ] || die "live mode: nothing would be kept. Run this in a persistent sysmaint session."
+  [ ! -e "$DIR" ] || die "$DIR already exists. Run 'kicoruki-code remove' first if you really want to start over."
+  [ -r "$APPROVE/authorize.policy" ] || die "there is no approval key yet ($APPROVE). Run 'kicoruki-approve setup' first."
+  workdir
+
+  say "creating the code key"
+  load_parent 2>err || die "cannot create the storage parent: $(tail -n1 err)"
+  t tpm2_getrandom -o totp.key 20 2>err || die "cannot get random bytes from the TPM"
+  [ "$(stat -c %s totp.key)" = 20 ] || die "short random data"
+  # the rule "whatever the approval key approved": the key works under a slip only
+  t tpm2_import -Q -C prim.ctx -G hmac:sha1 -i totp.key -L "$APPROVE/authorize.policy" -a "sign|noda" -u totp.pub -r totp.priv 2>err ||
+    die "cannot import the code key: $(tail -n1 err)"
+  t tpm2_load -Q -C prim.ctx -u totp.pub -r totp.priv -c totp.ctx 2>err || die "the TPM does not load the new code key: $(tail -n1 err)"
+
+  base32 <totp.key | tr -d '=\n' >totp.b32
+  local uri
+  uri="otpauth://totp/$(printf '%s' "$LABEL" | sed 's/ /%20/g')?secret=$(cat totp.b32)&issuer=kicoruki&algorithm=SHA1&digits=6&period=30"
+  echo
+  echo "Scan this with the authenticator app on each phone (entry name: $LABEL):"
+  echo
+  printf '%s' "$uri" | qrencode -t ANSIUTF8 || die "cannot draw the QR code"
+  [ "$show_secret" = 1 ] && { echo; echo "Secret (base32), for an offline paper copy only: $(cat totp.b32)"; }
+  uri=""
+  echo
+  ask "Press Enter when the phones have it. " || true
+  # compare one code with the phone; computed here from the secret, since the TPM
+  # gives codes in an approved boot only
+  local now sc
+  now=$(date +%s)
+  if [ -t 0 ] && [ $(( 30 - now % 30 )) -lt 15 ]; then
+    echo "Waiting $(( 30 - now % 30 )) s for the next code ..."
+    sleep $(( 30 - now % 30 )); now=$(date +%s)
+  fi
+  be64 $(( now / 30 )) >step.bin
+  sc=$(truncate_code "$(openssl dgst -sha1 -mac HMAC -macopt "hexkey:$(hex totp.key)" -r step.bin | cut -d' ' -f1)") || die "cannot compute a code"
+  echo "Code at $(date -d "@$now" '+%H:%M:%S'): $sc   (valid for $(( 30 - now % 30 )) more seconds)"
+  ask "Does the phone show the same code? [y/N] " || REPLY=n
+  case $REPLY in
+    y|Y|yes|YES) ;;
+    *) die "not confirmed. Nothing was kept; check the phone's clock and run setup again." ;;
+  esac
+  head -c 20 /dev/zero >totp.key; head -c 64 /dev/zero >totp.b32; rm -f totp.key totp.b32
+
+  local stage
+  mkdir -p "$(dirname "$DIR")" || die "cannot create $(dirname "$DIR")"
+  stage=$(mktemp -d "$(dirname "$DIR")/.code.XXXXXX") || die "cannot write next to $DIR"
+  cp totp.pub totp.priv "$stage"/ && chmod 600 "$stage"/* && chmod 700 "$stage" && sync "$stage"/* && mv -T "$stage" "$DIR" ||
+    { rm -rf "$stage"; die "cannot store the code key in $DIR"; }
+  echo
+  say "done. The code key is in $DIR (a TPM-bound blob, useless on another machine)."
+  say "The code appears at boot once the boot images are rebuilt and approved:"
+  say "  sudo dracut -f --regenerate-all && sudo kicoruki-build"
+}
+
+# ------------------------------------------------------------------ status
+cmd_status() {
+  need tpm2_createprimary tpm2_load tpm2_flushcontext
+  [ "$(id -u)" = 0 ] || die "run as root"
+  [ -d "$DIR" ] || { say "not set up ($DIR does not exist)"; return 1; }
+  workdir
+  if load_parent 2>err && t tpm2_load -Q -C prim.ctx -u "$DIR/totp.pub" -r "$DIR/totp.priv" -c totp.ctx 2>err; then
+    say "code key: loads in this TPM"
+  else
+    say "code key: DOES NOT LOAD in this TPM ($(tail -n1 err))"; return 1
+  fi
+}
+
+# ------------------------------------------------------------------ remove
+cmd_remove() {
+  [ "$(id -u)" = 0 ] || die "run as root"
+  [ -d "$DIR" ] || { say "nothing to remove ($DIR does not exist)"; return 0; }
+  echo "This deletes the code key in $DIR. The phone entry '$LABEL' becomes useless,"
+  echo "and boots show no code until a new setup."
+  ask "Type REMOVE to continue: " || REPLY=""
+  [ "$REPLY" = REMOVE ] || die "not removed"
+  rm -rf "${DIR:?}" && say "deleted $DIR"
+}
+
+case ${1:-} in
+  setup)  shift; cmd_setup "$@" ;;
+  status) shift; cmd_status ;;
+  remove) shift; cmd_remove ;;
+  *) echo "usage: kicoruki-code setup [--show-secret] | status | remove" >&2; exit 1 ;;
+esac

@@ -1,0 +1,66 @@
+direction: down
+
+style.fill: "#0d1117"
+
+classes: {
+  box: {
+    style: {
+      border-radius: 18
+      fill: "#e6edf3"
+      stroke: "#9aa4af"
+      stroke-width: 2
+      font-color: "#0d1117"
+    }
+  }
+  group: {
+    label.near: top-left
+    style: {
+      fill: "#161b22"
+      stroke: "#57606a"
+      font-color: "#f0f6fc"
+    }
+  }
+}
+
+maintenance: "Maintenance (running system)" {
+  class: group
+  build: "kicoruki-build\none UKI per kernel and boot mode" {class: box}
+  sign: "kicoruki-sign\nTPM signing key + passphrase" {class: box}
+  approve: "kicoruki-approve\npredicts PCRs\nTPM approval key + passphrase" {class: box}
+  signed: "Signed systemd-boot and UKIs\non the EFI partition" {class: box}
+  slips: "Slips\nexpected PCRs + maximum counter value\non the EFI partition" {class: box}
+  build -> sign -> signed
+  build -> approve -> slips
+}
+
+firmware: "Firmware (SPI flash)" {
+  class: group
+  coreboot: "coreboot" {class: box}
+  edk2: "EDK2 payload\nSecure Boot db: signing certificate only" {class: box}
+  coreboot -> edk2
+}
+
+boot: "Boot" {
+  class: group
+  sdboot: "systemd-boot\nverified against db, measured into PCR 4" {class: box}
+  uki: "UKI: kernel, initramfs, command line\nverified against db, measured into PCR 4, 9 and 11" {class: box}
+  initramfs: "initramfs" {
+    class: group
+    style.fill: "#21262d"
+    switches: "kicoruki-switches\ndevice switch table" {class: box}
+    tpm: "kicoruki-tpm\nTPM: PCRs must match a slip" {class: box}
+    code: "kicoruki-code\nTOTP code" {class: box}
+    disk: "kicoruki-disk\ndisk secret + passphrase" {class: box}
+    tpm -> code
+    tpm -> disk
+  }
+  sdboot -> uki
+  uki -> initramfs.switches
+  uki -> initramfs.tpm
+}
+
+firmware.edk2 -> boot.sdboot
+maintenance.signed -> boot.sdboot
+maintenance.slips -> boot.initramfs.tpm
+
+(** -> **)[*].style.stroke: "#c9d1d9"

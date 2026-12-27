@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""kicoruki-sb-keys: list and change the firmware's Secure Boot key lists.
+
+Once Linux runs, the firmware refuses unsigned changes to its key lists. A UEFI Shell runs
+before Linux, where they are allowed. This script installs Debian's shell (package
+efi-shell-x64), signed with the TPM key, adds a one-time boot menu entry and writes the
+file the shell loads.
+
+Usage (as root):
+  kicoruki-sb-keys list                show what the allowed list (db), KEK and PK hold now, with
+                                       a SHA-256 fingerprint per certificate. Changes nothing.
+  kicoruki-sb-keys add-cert FILE.der   add that certificate to the allowed list (db)
+  kicoruki-sb-keys freeze              replace the platform key (PK) by one whose private key exists
+                                       nowhere, and empty the key exchange list (KEK)
+  kicoruki-sb-keys clean               afterwards: remove the shell, its menu entry and the files
+Option for add-cert and freeze:
+  --unsigned-shell               install the shell without a signature. It then starts only
+                                 with Secure Boot switched off in the setup menu. For a machine
+                                 whose signing key is lost.
+In the shell (boot menu entry "UEFI Shell (one time, for kicoruki-sb-keys)"):
+  fs0:
+  dmpstore -all -l addcert.dmp       (or freeze.dmp)
+  reset
+
+add-cert appends; nothing is removed from the allowed list.
+freeze: afterwards no key exists that could sign a change of the lists. They can still be
+changed through a UEFI Shell with this script.
+
+Both change the Secure Boot part of the boot record: boots show no code until the new state
+is approved (kicoruki-build).
+"""
+import getpass
+import hashlib
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+import zlib
+
+ESP = os.environ.get("KICORUKI_SB_KEYS_ESP", "/boot/efi")
+CERT_OUT = ESP + "/addcert.dmp"
+FREEZE_OUT = ESP + "/freeze.dmp"
+SHELL_SRC = os.environ.get("KICORUKI_SB_KEYS_SHELL", "/usr/share/efi-shell-x64/shellx64.efi")
+SHELL_DST = ESP + "/shellx64.efi"
+ENTRY = ESP + "/loader/entries/zz-kicoruki-sb-keys-shell.conf"
+EFIVARS = os.environ.get("KICORUKI_SB_KEYS_EFIVARS", "/sys/firmware/efi/efivars")
+ENTRY_TEXT = "title UEFI Shell (one time, for kicoruki-sb-keys)\nefi /shellx64.efi\n"
+SIGNER = os.environ.get("KICORUKI_SB_KEYS_SIGNER", "/usr/local/sbin/kicoruki-sign")       # signing key inside the TPM
+SIGNKEY = os.environ.get("KICORUKI_SB_KEYS_SIGNKEY", "/etc/kicoruki/sign/sign.key")
+GUID_GLOBAL = uuid.UUID("8be4df61-93ca-11d2-aa0d-00e098032b8c").bytes_le     # PK and KEK
+GUID_DB = uuid.UUID("d719b2cb-3d3a-4596-a3bc-dad00e67656f").bytes_le         # allowed and forbidden lists
+GUID_MODE = uuid.UUID("c076ec0c-7028-4399-a072-71ee5c448b9f").bytes_le       # the CustomMode setting
+OWNER = bytes([0x11]) * 16                      # shown as 11111111-1111-1111-1111-111111111111
+GUID_PKCS7 = bytes.fromhex("9dd2af4adf68ee498aa9347d375665a7")     # EFI_CERT_TYPE_PKCS7_GUID
+GUID_X509 = bytes.fromhex("a159c0a5e494a74a87b5ab155c2bf072")      # EFI_CERT_X509_GUID
+NV, BS, RT, TIMED, APPEND = 0x01, 0x02, 0x04, 0x20, 0x40
+PK_SUBJECT = "/CN=Platform key - private key not recorded"
+
+
+def fail(msg):
+    print("kicoruki-sb-keys: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def record(name, guid, attributes, data):
+    """One variable in the file format of the shell's 'dmpstore -l'."""
+    n = (name + "\0").encode("utf-16-le")
+    body = struct.pack("<II", len(n), len(data)) + n + guid + struct.pack("<I", attributes) + data
+    return body + struct.pack("<I", zlib.crc32(body))
+
+
+def unsigned_header():
+    """Start of a key-list update that carries no signature. The firmware takes it in custom mode only."""
+    t = time.gmtime()
+    efi_time = struct.pack("<HBBBBBBIhBB", t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, 0, 0, 0, 0, 0)
+    header = efi_time + struct.pack("<IHH", 24, 0x0200, 0x0EF1) + GUID_PKCS7
+    assert len(efi_time) == 16 and len(header) == 40
+    return header
+
+
+def cert_entry(der):
+    """One X.509 certificate as a signature list."""
+    return GUID_X509 + struct.pack("<III", 28 + 16 + len(der), 0, 16 + len(der)) + OWNER + der
+
+
+def in_custom_mode(records):
+    """Custom mode on, the given changes, custom mode off."""
+    return record("CustomMode", GUID_MODE, NV | BS, b"\x01") + records + record("CustomMode", GUID_MODE, NV | BS, b"\x00")
+
+
+def describe(der, what):
+    try:
+        r = subprocess.run(["openssl", "x509", "-inform", "DER", "-noout", "-subject", "-enddate"],
+                           input=der, capture_output=True)
+    except FileNotFoundError:
+        fail("openssl is not installed")
+    if r.returncode != 0 or len(der) < 64 or len(der) > 8192:
+        fail(f"{what} is not one X.509 certificate in DER form")
+    for line in r.stdout.decode(errors="replace").strip().splitlines():
+        print("  " + line)
+    print(f"  SHA-256 fingerprint: {hashlib.sha256(der).hexdigest()}")
+
+
+def key_set_up():
+    return os.path.exists(SIGNER) and os.path.exists(SIGNKEY)
+
+
+def cert_trusted():
+    return subprocess.run([SIGNER, "trusted"], capture_output=True).returncode == 0
+
+
+def secure_boot_on():
+    return read_list("SecureBoot")[1] == b"\x01"
+
+
+def uki_sign(args, passphrase):
+    """Run kicoruki-sign with the passphrase handed over through a pipe, never through a file."""
+    r, w = os.pipe()
+    os.write(w, passphrase.encode())
+    os.close(w)
+    try:
+        return subprocess.run([SIGNER, args[0], "--passphrase-file", f"/dev/fd/{r}"] + args[1:],
+                              pass_fds=[r]).returncode
+    finally:
+        os.close(r)
+
+
+def sign_with_tpm(src, dst):
+    """Sign an EFI program with the key inside the TPM; asks for the signing passphrase."""
+    try:
+        os.close(os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY))
+    except OSError:
+        fail("no terminal to ask for the signing passphrase; the UEFI Shell was not installed. "
+             "Run this script from a terminal.")
+    for _ in range(3):
+        try:
+            p = getpass.getpass("kicoruki-sb-keys: signing passphrase, to sign the UEFI Shell: ")
+        except (EOFError, KeyboardInterrupt):
+            p = ""
+        if not p:
+            break
+        rc = uki_sign(["check"], p)
+        if rc == 0:
+            if uki_sign(["pe", src, dst], p) != 0:
+                fail("the signing key in the TPM could not sign the UEFI Shell (see the message above)")
+            return
+        if rc != 2:
+            fail("the signing key in the TPM could not be used (see the message above)")
+        print("kicoruki-sb-keys: wrong signing passphrase", file=sys.stderr)
+    fail("the signing passphrase was not given; the UEFI Shell was not installed")
+
+
+def precheck(unsigned):
+    """Stop before anything is written if the shell cannot be installed."""
+    if not os.path.exists(SHELL_SRC):
+        fail(f"the UEFI Shell is not installed ({SHELL_SRC} is missing). "
+             "Install it with:  sudo apt install efi-shell-x64   then run this script again.")
+    if unsigned:
+        return
+    if not key_set_up():
+        fail("cannot sign the UEFI Shell: the signing key in the TPM is not set up "
+             "('sudo kicoruki-sign setup'). To use the shell with Secure Boot switched off, "
+             "run this again with --unsigned-shell.")
+    # with Secure Boot off the signature is not checked: enough for the first enrolment
+    if secure_boot_on() and not cert_trusted():
+        fail("the UEFI Shell would not start: Secure Boot is on and the signing certificate is not "
+             "on the allowed list ('sudo kicoruki-sign status'). Switch Secure Boot off in the setup "
+             "menu, then run this again.")
+
+
+def install_shell(unsigned):
+    """Put Debian's UEFI Shell on the boot partition, signed unless told otherwise, with a boot menu entry."""
+    with tempfile.TemporaryDirectory() as tmp:
+        ready = tmp + "/shellx64.efi"
+        if unsigned:
+            shutil.copyfile(SHELL_SRC, ready)
+            how = "not signed: it starts only with Secure Boot switched off"
+        else:
+            sign_with_tpm(SHELL_SRC, ready)
+            how = "signed with the signing key in the TPM"
+        try:
+            shutil.copyfile(ready, SHELL_DST + ".new")
+            os.replace(SHELL_DST + ".new", SHELL_DST)
+            os.makedirs(os.path.dirname(ENTRY), exist_ok=True)
+            with open(ENTRY + ".new", "w") as f:
+                f.write(ENTRY_TEXT)
+            os.replace(ENTRY + ".new", ENTRY)
+        except OSError as e:
+            fail(f"cannot write to the boot partition: {e.strerror}")
+    print(f"wrote {SHELL_DST} (Debian's UEFI Shell, {how})")
+    print(f"wrote {ENTRY}")
+
+
+def write_file(out, blob):
+    try:
+        fd = os.open(out + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(blob)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(out + ".new", out)
+    except OSError as e:
+        fail(f"cannot write {out}: {e.strerror}")
+    print(f"wrote {out} ({len(blob)} bytes)")
+
+
+def finish(out, unsigned):
+    install_shell(unsigned)
+    print()
+    if unsigned:
+        print("Switch Secure Boot off in the setup menu first: the shell is not signed.")
+    print('Reboot and choose "UEFI Shell (one time, for kicoruki-sb-keys)" in the boot menu.')
+    print("Before systemd-boot is installed: firmware menu, Boot Maintenance Manager, Boot From File, shellx64.efi.")
+    print("There, type:")
+    print("  fs0:")
+    print("  dmpstore -all -l " + os.path.basename(out))
+    print("  reset")
+    print("Afterwards:  kicoruki-sb-keys list  to check,  kicoruki-sb-keys clean  to remove the shell again, and")
+    print("kicoruki-build to approve the changed Secure Boot state. Until then boots show no code.")
+    return 0
+
+
+def add_cert(path, unsigned):
+    """Prepare the addition of an X.509 certificate (DER file) to the allowed list."""
+    precheck(unsigned)
+    try:
+        with open(path, "rb") as f:
+            der = f.read()
+    except OSError as e:
+        fail(f"cannot read {path}: {e.strerror}")
+    if der.lstrip().startswith(b"-----BEGIN"):
+        fail(f"{path} is a PEM file; give the DER file (for the signing key in the TPM: /etc/kicoruki/sign/sign.der)")
+    print(f"certificate to add to the allowed list: {path}")
+    describe(der, path)
+    print("Every program signed with this certificate's key will be allowed to start.")
+    write_file(CERT_OUT, in_custom_mode(record("db", GUID_DB, NV | BS | RT | TIMED | APPEND, unsigned_header() + cert_entry(der))))
+    return finish(CERT_OUT, unsigned)
+
+
+def freeze(unsigned):
+    """Prepare a platform key whose private key exists nowhere, and the removal of all KEK entries."""
+    precheck(unsigned)
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            # The private key goes to /dev/null: it is never written to a file or shown.
+            r = subprocess.run(["openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+                                "-days", "36500", "-subj", PK_SUBJECT, "-keyout", "/dev/null",
+                                "-outform", "DER", "-out", tmp + "/pk.der"], capture_output=True, text=True)
+        except FileNotFoundError:
+            fail("openssl is not installed")
+        if r.returncode != 0:
+            fail("openssl could not make the platform key certificate: " + (r.stderr.strip().splitlines() or ["no message"])[-1])
+        with open(tmp + "/pk.der", "rb") as f:
+            der = f.read()
+    print("new platform key (PK); its private key was not stored anywhere:")
+    describe(der, "the new platform key")
+    print("The key exchange list (KEK) will be emptied. The allowed list is not touched.")
+    print("After this, no signed update of the key lists is accepted from anybody.")
+    attrs = NV | BS | RT | TIMED
+    blob = in_custom_mode(record("KEK", GUID_GLOBAL, attrs, unsigned_header())                 # no entries: removes the list
+                          + record("PK", GUID_GLOBAL, attrs, unsigned_header() + cert_entry(der)))
+    write_file(FREEZE_OUT, blob)
+    return finish(FREEZE_OUT, unsigned)
+
+
+def clean():
+    gone = []
+    for p in [CERT_OUT, FREEZE_OUT, SHELL_DST, ENTRY]:
+        try:
+            os.unlink(p)
+            gone.append(p)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            fail(f"cannot remove {p}: {e.strerror}")
+    print("removed: " + (", ".join(gone) if gone else "nothing, all clean already"))
+    return 0
+
+
+# ------------------------------------------------------------------ list
+LIST_TYPES = {"a159c0a5e494a74a87b5ab155c2bf072": "certificate",
+              "2616c4c14c509240aca941f936934328": "SHA-256 hash",
+              "07533effd09fc94885f18ad56c701e01": "SHA-384 hash",
+              "ae0f3e09c4a6504f9f1bd41e2b89c19a": "SHA-512 hash"}
+
+
+def cert_subject(der):
+    try:
+        r = subprocess.run(["openssl", "x509", "-inform", "der", "-noout", "-subject", "-nameopt", "multiline"],
+                           input=der, capture_output=True)
+        lines = [line.strip() for line in r.stdout.decode(errors="replace").splitlines()[1:]]
+        for line in lines:
+            if line.startswith("commonName"):
+                return line.split("=", 1)[1].strip()
+        return "; ".join(lines) or "(unreadable certificate)"
+    except OSError:
+        return "(openssl is missing)"
+
+
+def read_list(prefix):
+    """(attributes, data) of the firmware setting with that name, or (None, None)."""
+    try:
+        names = sorted(os.listdir(EFIVARS))
+    except OSError:
+        fail(f"cannot read the firmware's settings in {EFIVARS}")
+    for name in names:
+        if name.rsplit("-", 5)[0] == prefix:
+            with open(os.path.join(EFIVARS, name), "rb") as f:
+                raw = f.read()
+            return raw[:4], raw[4:]
+    return None, None
+
+
+def list_keys():
+    if os.geteuid() != 0 and "KICORUKI_SB_KEYS_EFIVARS" not in os.environ:
+        fail("run as root")
+    for var, title in (("db", "allowed list (db)"), ("KEK", "key exchange keys (KEK)"), ("PK", "platform key (PK)")):
+        attrs, data = read_list(var)
+        if data is None:
+            print(f"{title}: not present")
+            continue
+        print(f"{title}: {len(data)} bytes, attributes {int.from_bytes(attrs, 'little'):#04x}")
+        off, n = 0, 0
+        while off + 28 <= len(data):
+            typ = data[off:off + 16].hex()
+            lsz, hsz, ssz = struct.unpack_from("<III", data, off + 16)
+            if lsz < 28 or ssz < 17 or off + lsz > len(data):
+                print("  (list is damaged from here)")
+                break
+            p = off + 28 + hsz
+            while p + ssz <= off + lsz:
+                n += 1
+                owner, body = data[p:p + 16], data[p + 16:p + ssz]
+                kind = LIST_TYPES.get(typ, "type " + typ)
+                if kind == "certificate":
+                    print(f"  {n}. certificate: {cert_subject(body)}   (owner {uuid.UUID(bytes_le=owner)})")
+                    print(f"     SHA-256 fingerprint: {hashlib.sha256(body).hexdigest()}")
+                else:
+                    print(f"  {n}. {kind}: {body.hex()}   (owner {uuid.UUID(bytes_le=owner)})")
+                p += ssz
+            off += lsz
+    for var in ("SecureBoot", "SetupMode", "VendorKeys"):
+        _, d = read_list(var)
+        if d is not None:
+            print(f"{var}: {d.hex()}")
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    unsigned = "--unsigned-shell" in args
+    args = [a for a in args if a != "--unsigned-shell"]
+    usage = "usage: kicoruki-sb-keys list | add-cert FILE.der | freeze | clean   [--unsigned-shell]"
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if args else 1
+    if args[0] == "list" and len(args) == 1 and not unsigned:
+        return list_keys()
+    if args[0] == "clean" and len(args) == 1 and not unsigned:
+        return clean()
+    if args[0] == "add-cert" and len(args) == 2:
+        return add_cert(args[1], unsigned)
+    if args[0] == "freeze" and len(args) == 1:
+        return freeze(unsigned)
+    fail(usage)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

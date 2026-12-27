@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kicoruki <kicoruki@localhost>
+Date: Fri, 25 Dec 2026 22:30:00 +0000
+Subject: [PATCH] UefiPayloadPkg: Measure the programs the firmware starts
+
+Link DxeTpm2MeasureBootLib into the security stub when TPM_ENABLE is
+set. The payload then extends the hash of every EFI program it starts
+into PCR 4, with the usual "Calling EFI Application" and separator
+events, and the GPT of the boot disk into PCR 5.
+
+Without it, the first program is checked against the Secure Boot lists
+but not recorded, so the boot record depends on that program measuring
+whatever comes next.
+
+Programs from the payload's own firmware volume, such as the setup and
+boot menu, are recorded as well, because UefiPayloadPkg publishes no
+measured-FV information. A boot that went through the menu therefore
+has a different PCR 4 than a direct boot.
+---
+ UefiPayloadPkg/UefiPayloadPkg.dsc | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/UefiPayloadPkg/UefiPayloadPkg.dsc b/UefiPayloadPkg/UefiPayloadPkg.dsc
+index 7a028eb..b2b0846 100644
+--- a/UefiPayloadPkg/UefiPayloadPkg.dsc
++++ b/UefiPayloadPkg/UefiPayloadPkg.dsc
+@@ -1199,6 +1199,9 @@
+       <LibraryClasses>
+ !if $(SECURE_BOOT_ENABLE) == TRUE
+       NULL|SecurityPkg/Library/DxeImageVerificationLib/DxeImageVerificationLib.inf
++!endif
++!if $(TPM_ENABLE) == TRUE
++      NULL|SecurityPkg/Library/DxeTpm2MeasureBootLib/DxeTpm2MeasureBootLib.inf
+ !endif
+   }
+ !endif

@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kicoruki <kicoruki@localhost>
+Date: Fri, 25 Dec 2026 22:30:00 +0000
+Subject: [PATCH] UefiPayloadPkg: Do not build default Secure Boot keys into
+ the payload
+
+EnrollDefaultKeys carries Microsoft's PK, two KEKs, five db
+certificates and the dbx baseline. Whenever the firmware starts with
+neither a PK nor a KEK it enrols them, replacing the allowed list,
+and it publishes them as the PKDefault, KEKDefault, dbDefault and
+dbxDefault variables.
+
+Leave the driver and the key files out. A machine whose key lists were
+set up by its owner then never gets other keys by itself: after the
+variable store is wiped it has no keys and stays in setup mode, with
+Secure Boot off, until the owner enrols keys again.
+
+The Secure Boot setup page shows the key origin as "Unknown" or
+"Custom", as it already does when the default variables are missing.
+---
+ UefiPayloadPkg/UefiPayloadPkg.dsc |   1 -
+ UefiPayloadPkg/UefiPayloadPkg.fdf | 105 ------------------------------
+ 2 files changed, 106 deletions(-)
+
+diff --git a/UefiPayloadPkg/UefiPayloadPkg.dsc b/UefiPayloadPkg/UefiPayloadPkg.dsc
+index 0f83d34..6a6ab9e 100644
+--- a/UefiPayloadPkg/UefiPayloadPkg.dsc
++++ b/UefiPayloadPkg/UefiPayloadPkg.dsc
+@@ -1221,7 +1221,6 @@
+ 
+ !if $(SECURE_BOOT_ENABLE) == TRUE
+   SecurityPkg/VariableAuthenticated/SecureBootConfigDxe/SecureBootConfigDxe.inf
+-  UefiPayloadPkg/EnrollDefaultKeys/EnrollDefaultKeys.inf
+ !endif
+ 
+   MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+diff --git a/UefiPayloadPkg/UefiPayloadPkg.fdf b/UefiPayloadPkg/UefiPayloadPkg.fdf
+index 91071db..7af9dfa 100644
+--- a/UefiPayloadPkg/UefiPayloadPkg.fdf
++++ b/UefiPayloadPkg/UefiPayloadPkg.fdf
+@@ -270,58 +270,6 @@ INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+ !if $(UNIVERSAL_PAYLOAD) == FALSE
+   !if $(SECURE_BOOT_ENABLE) == TRUE
+     INF SecurityPkg/VariableAuthenticated/SecureBootConfigDxe/SecureBootConfigDxe.inf
+-    INF UefiPayloadPkg/EnrollDefaultKeys/EnrollDefaultKeys.inf
+-
+-    FILE FREEFORM = 3d844ea9-e7da-48c5-a031-fa22b10f8d7b {
+-      SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/dbx_microsoft_baseline.bin
+-      SECTION UI = "Microsoft Corporation DBX Baseline"
+-    }
+-
+-    FILE FREEFORM = 4e52dd60-d79e-42c5-8337-089232ea5c87 {
+-      SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/dbx_microsoft_update.bin
+-      SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/dbx_microsoft_append.esl
+-      SECTION UI = "Microsoft Corporation DBX Update"
+-    }
+-
+-    FILE FREEFORM = 73282f84-7909-4e87-adf0-845d5da335ab {
+-      SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/db_microsoft_uefi_2011.der
+-      SECTION UI = "Microsoft Corporation DB UEFI 2011"
+-    }
+-
+-    FILE FREEFORM = 9b29f606-5102-4de1-a88a-ff6210bd8b65 {
+-      SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/db_microsoft_win_2011.der
+-      SECTION UI = "Microsoft Corporation DB Windows 2011"
+-    }
+-
+-    FILE FREEFORM = c7769261-fe8d-4e15-b334-cadf4364ad92 {
+-      SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/db_microsoft_uefi_2023.der
+-      SECTION UI = "Microsoft Corporation DB UEFI 2023"
+-    }
+-
+-    FILE FREEFORM = 4ac66f32-6895-46fc-ad00-f1c81d06c668 {
+-      SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/db_microsoft_win_uefi_2023.der
+-      SECTION UI = "Microsoft Corporation DB Windows UEFI 2023"
+-    }
+-
+-    FILE FREEFORM = f5a81b7b-419a-4a92-8212-1c369bcbe2cb {
+-      SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/db_microsoft_oprom_uefi_2023.der
+-      SECTION UI = "Microsoft Corporation DB Option ROM UEFI 2023"
+-    }
+-
+-    FILE FREEFORM = 73f89874-b2ec-4c28-a7e3-7d8030134e0b {
+-      SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/kek_microsoft_2011.der
+-      SECTION UI = "Microsoft Corporation KEK CA 2011"
+-    }
+-
+-    FILE FREEFORM = cce7d8e7-aae8-4697-b5c0-ef35a92a059f {
+-      SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/kek_microsoft_2023.der
+-      SECTION UI = "Microsoft Corporation KEK 2K CA 2023"
+-    }
+-
+-    FILE FREEFORM = 701649dd-8739-40b9-bbdb-9ca434fdcd3b {
+-      SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/pk_microsoft_oem_2023.der
+-      SECTION UI = "Microsoft Corporation OEM PK 2023"
+-    }
+   !endif
+ !endif
+ 
+@@ -558,59 +506,6 @@ READ_LOCK_CAP      = TRUE
+ READ_LOCK_STATUS   = TRUE
+ 
+ INF SecurityPkg/VariableAuthenticated/SecureBootConfigDxe/SecureBootConfigDxe.inf
+-INF UefiPayloadPkg/EnrollDefaultKeys/EnrollDefaultKeys.inf
+-
+-FILE FREEFORM = 3d844ea9-e7da-48c5-a031-fa22b10f8d7b {
+-  SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/dbx_microsoft_baseline.bin
+-  SECTION UI = "Microsoft Corporation DBX Baseline"
+-}
+-
+-FILE FREEFORM = 4e52dd60-d79e-42c5-8337-089232ea5c87 {
+-  SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/dbx_microsoft_update.bin
+-  SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/dbx_microsoft_append.esl
+-  SECTION UI = "Microsoft Corporation DBX Update"
+-}
+-
+-FILE FREEFORM = 73282f84-7909-4e87-adf0-845d5da335ab {
+-  SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/db_microsoft_uefi_2011.der
+-  SECTION UI = "Microsoft Corporation DB UEFI 2011"
+-}
+-
+-FILE FREEFORM = 9b29f606-5102-4de1-a88a-ff6210bd8b65 {
+-  SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/db_microsoft_win_2011.der
+-  SECTION UI = "Microsoft Corporation DB Windows 2011"
+-}
+-
+-FILE FREEFORM = c7769261-fe8d-4e15-b334-cadf4364ad92 {
+-  SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/db_microsoft_uefi_2023.der
+-  SECTION UI = "Microsoft Corporation DB UEFI 2023"
+-}
+-
+-FILE FREEFORM = 4ac66f32-6895-46fc-ad00-f1c81d06c668 {
+-  SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/db_microsoft_win_uefi_2023.der
+-  SECTION UI = "Microsoft Corporation DB Windows UEFI 2023"
+-}
+-
+-FILE FREEFORM = f5a81b7b-419a-4a92-8212-1c369bcbe2cb {
+-  SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/db_microsoft_oprom_uefi_2023.der
+-  SECTION UI = "Microsoft Corporation DB Option ROM UEFI 2023"
+-}
+-
+-FILE FREEFORM = 73f89874-b2ec-4c28-a7e3-7d8030134e0b {
+-  SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/kek_microsoft_2011.der
+-  SECTION UI = "Microsoft Corporation KEK CA 2011"
+-}
+-
+-FILE FREEFORM = cce7d8e7-aae8-4697-b5c0-ef35a92a059f {
+-  SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/kek_microsoft_2023.der
+-  SECTION UI = "Microsoft Corporation KEK 2K CA 2023"
+-}
+-
+-FILE FREEFORM = 701649dd-8739-40b9-bbdb-9ca434fdcd3b {
+-  SECTION RAW = UefiPayloadPkg/EnrollDefaultKeys/keys/pk_microsoft_oem_2023.der
+-  SECTION UI = "Microsoft Corporation OEM PK 2023"
+-}
+-
+ !endif
+ !endif
+ 

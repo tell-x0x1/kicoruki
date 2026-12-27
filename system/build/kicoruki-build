@@ -1,0 +1,549 @@
+#!/bin/bash
+# kicoruki-build: build, sign, approve and install one UKI per kernel and boot mode,
+# plus systemd-boot. Kernel command lines come from grub.cfg.
+#
+# Images are staged and verified on the encrypted root before they are copied to the
+# EFI partition. Run as root after a kernel, initramfs or grub.cfg change. The apt hook
+# does this; after a manual "dracut -f", run it by hand.
+#
+# Usage: kicoruki-build [--prune-first]
+#   --prune-first  delete entries of removed kernels first (full EFI partition)
+#
+# Exit status: 0 up to date
+#              1 something failed; files that could not be updated are unchanged
+#              2 up to date, but a boot file had been changed by something else (restored)
+set -euo pipefail
+umask 077
+
+ESP=/boot/efi
+DIR=$ESP/EFI/kicoruki
+ENT=$ESP/loader/entries
+STATE=/var/lib/kicoruki
+STAGE=$STATE/staged
+GRUBCFG=/boot/grub/grub.cfg
+STUB=/usr/lib/systemd/boot/efi/linuxx64.efi.stub
+SDBOOT=/usr/lib/systemd/boot/efi/systemd-bootx64.efi
+APPROVER=/usr/local/sbin/kicoruki-approve
+APPROVE_CONF=/etc/kicoruki/approve
+SIGNER=/usr/local/sbin/kicoruki-sign           # signing key inside the TPM
+SIGNCONF=/etc/kicoruki/sign
+SIGNCRT=$SIGNCONF/sign.crt
+SLIPS_STATE=$STATE/kicoruki.slips      # the approvals, on the encrypted root
+SLIPS_ESP=$DIR/kicoruki.slips          # verified copy, read by the initramfs
+LOADER_NAME=systemd-bootx64.efi           # our signed systemd-boot on the EFI partition
+BOOT_LABEL="kicoruki"                     # its firmware boot entry
+BOOT_LOADER='\EFI\kicoruki\systemd-bootx64.efi'
+
+# number;name;GRUB menu title to take the command line from.
+# Higher numbers sort first in the menu. The first mode is the default.
+MODES=(
+  "4;persistent-user;PERSISTENT Mode | USER Session"
+  "3;persistent-sysmaint;PERSISTENT Mode | SYSMAINT Session"
+  "2;live-user;LIVE Mode | USER Session"
+  "1;live-sysmaint;LIVE Mode | SYSMAINT Session"
+)
+
+LOADER_CONF='timeout menu-force
+default ks-*-4-persistent-user.conf
+editor no
+auto-entries no
+auto-firmware yes
+'
+PRUNE_FIRST=0
+case ${1:-} in
+  "") ;;
+  --prune-first) PRUNE_FIRST=1 ;;
+  *) echo "usage: kicoruki-build [--prune-first]" >&2; exit 1 ;;
+esac
+
+CHANGED=0
+FAILED=0
+ALERTS=0
+die()   { echo "kicoruki-build: ERROR: $*" >&2; exit 1; }
+say()   { echo "kicoruki-build: $*"; }
+fail()  { echo "kicoruki-build: FAILED: $*" >&2; FAILED=$((FAILED + 1)); }
+alert() { echo "kicoruki-build: WARNING: $*" >&2; ALERTS=$((ALERTS + 1)); }
+
+[ "$(id -u)" = 0 ] || die "run as root"
+if [ "$(findmnt -no FSTYPE /)" = overlay ]; then
+  say "live mode, not touching the EFI partition"
+  exit 0
+fi
+mountpoint -q "$ESP" || die "$ESP is not mounted"
+for f in "$STUB" "$SDBOOT" "$GRUBCFG"; do
+  [ -r "$f" ] || die "missing $f"
+done
+command -v efibootmgr >/dev/null || die "efibootmgr is not installed (apt install efibootmgr)"
+
+# needs the signing key and its certificate in db
+[ -x "$SIGNER" ] && [ -f "$SIGNCONF/sign.key" ] ||
+  die "no signing key. Run: kicoruki-sign setup"
+"$SIGNER" trusted ||
+  die "the certificate of the signing key is not on the firmware's allowed list. Nothing was changed. Run: kicoruki-sb-keys add-cert $SIGNCONF/sign.der"
+
+# one run at a time
+exec 9>/run/lock/kicoruki-build.lock
+flock -w 600 9 || die "another run did not finish within 10 minutes"
+
+TMP=$(mktemp -d /var/tmp/kicoruki-build.XXXXXX)
+trap 'rm -rf "$TMP" /run/kicoruki/approve.pending' EXIT
+PEM=$TMP/sign.pem                # certificate that the signatures are checked against
+cp "$SIGNCRT" "$PEM"
+
+# helpers that change these counters must not run in a subshell
+
+digest_stdin() { sha256sum | cut -d' ' -f1; }
+digest()       { digest_stdin < "$1"; }
+get_state()    { cat "$1" 2>/dev/null || true; }
+put_state()    { printf '%s\n' "$2" > "$1.new" && mv -f "$1.new" "$1"; }
+record()       { echo "$STATE/installed/$(printf '%s' "$1" | tr '/ ' '__')"; }
+
+# a change to this script rebuilds everything
+SELF=$(digest "$0")
+
+has() { [[ " $1 " == *" $2 "* ]]; }
+
+# command line of the first GRUB entry whose title contains $1
+# (not the one-off "remove-sysmaint" entry)
+grub_cmdline() {
+  awk -v t="$1" '
+    $1 == "menuentry" && index($0, t) { f = 1; next }
+    $1 == "menuentry" || $1 == "submenu" { f = 0 }
+    f && $1 == "linux" {
+      s = ""; for (i = 3; i <= NF; i++) s = s (i > 3 ? " " : "") $i
+      f = 0
+      if (s !~ /(^| )remove-sysmaint( |$)/) { print s; exit }
+    }' "$GRUBCFG"
+}
+
+# refuse a command line that does not fit its mode
+check_cmdline() {
+  local n=$1 c=$2
+  [[ " $c " == *" root="* ]] || return 1
+  if has "$c" remove-sysmaint; then return 1; fi
+  # no shell in the initramfs: the TPM is still in its approved state there
+  has "$c" rd.shell=0 || return 1
+  has "$c" rd.emergency=halt || has "$c" rd.emergency=reboot || return 1
+  case $n in
+    *sysmaint) has "$c" boot-role=sysmaint || return 1 ;;
+    *)         if has "$c" boot-role=sysmaint; then return 1; fi ;;
+  esac
+  case $n in
+    live-*) has "$c" rootovl || return 1 ;;
+    *)      if has "$c" rootovl; then return 1; fi ;;
+  esac
+  return 0
+}
+
+# ---------------------------------------------------------------- signing
+PASS=""          # the signing passphrase, once it has been entered and checked
+PASS_GIVEN_UP=0
+
+# ask for the signing passphrase once per run; returns 1 if there is none
+need_pass() {
+  local try p rc
+  [ -n "$PASS" ] && return 0
+  [ "$PASS_GIVEN_UP" = 0 ] || return 1
+  for try in 1 2 3; do
+    if [ -n "${KICORUKI_SIGN_PASSPHRASE_FILE:-}" ]; then
+      p=$(cat "$KICORUKI_SIGN_PASSPHRASE_FILE") || p=""
+    elif { : > /dev/tty; } 2>/dev/null; then
+      printf '%s' "kicoruki-build: signing passphrase, to sign the new or changed boot files and modules: " > /dev/tty
+      IFS= read -rs p < /dev/tty || p=""
+      printf '\n' > /dev/tty
+    else
+      echo "kicoruki-build: no terminal to ask for the signing passphrase. Run 'sudo kicoruki-build' from a terminal." >&2
+      break
+    fi
+    rc=0
+    [ -n "$p" ] && "$SIGNER" check --passphrase-file <(printf '%s' "$p") || rc=$?
+    if [ -n "$p" ] && [ "$rc" = 0 ]; then PASS=$p; return 0; fi
+    if [ -n "$p" ] && [ "$rc" != 2 ]; then
+      echo "kicoruki-build: the signing key in the TPM could not be used (see the message above)" >&2
+      break
+    fi
+    echo "kicoruki-build: wrong signing passphrase" >&2
+    [ -z "${KICORUKI_SIGN_PASSPHRASE_FILE:-}" ] || break
+  done
+  PASS_GIVEN_UP=1
+  return 1
+}
+
+# sign EFI program $1 into $2
+sign_efi() {
+  need_pass || return 1
+  "$SIGNER" pe --passphrase-file <(printf '%s' "$PASS") "$1" "$2"
+}
+
+# build the signed UKI of kernel $1 with command line $2 into $3
+build_uki() {
+  need_pass || return 1
+  rm -f "$TMP/unsigned.efi"
+  ukify build --linux="/boot/vmlinuz-$1" --initrd="/boot/initrd.img-$1" \
+      --cmdline="$2" --uname="$1" --output="$TMP/unsigned.efi" >/dev/null &&
+    sign_efi "$TMP/unsigned.efi" "$3" && rm -f "$TMP/unsigned.efi"
+}
+
+# ---------------------------------------------------------------- staging
+declare -A READY   # staged image name -> verified digest (only images safe to install)
+
+# is staged image $1 present, built from inputs $2 (empty: any) and unchanged?
+# marks it READY
+staged_ok() {
+  local n=$1 key=$2 rec have
+  [ -f "$STAGE/$n" ] || return 1
+  if [ -n "$key" ] && [ "$(get_state "$STAGE/$n.key")" != "$key" ]; then return 1; fi
+  rec=$(get_state "$STAGE/$n.sum")
+  [ -n "$rec" ] || return 1              # staging was interrupted: rebuild quietly
+  have=$(digest "$STAGE/$n") || have=unreadable
+  if [ "$have" != "$rec" ]; then
+    alert "staged copy $STAGE/$n no longer matches its verified digest; not using it"
+    return 1
+  fi
+  READY[$n]=$rec
+  return 0
+}
+
+# move verified image $2 (digest $3, inputs $4) into staging as $1
+stage() {
+  local n=$1 img=$2 d=$3 key=$4
+  rm -f "$STAGE/$n.key" "$STAGE/$n.sum" &&
+    mv -f "$img" "$STAGE/$n" &&
+    [ "$(digest "$STAGE/$n")" = "$d" ] &&
+    put_state "$STAGE/$n.sum" "$d" &&
+    put_state "$STAGE/$n.key" "$key" || return 1
+  READY[$n]=$d
+}
+
+# ---------------------------------------------------------------- installing
+# make $2 on the EFI partition a copy of $1 with digest $3; 0 only if it then is.
+# Called in "||" context, where set -e is off, so every step is checked.
+install_file() {
+  local src=$1 dst=$2 want=$3 rec have need avail
+  [ -n "$want" ] || { fail "no verified digest for $src"; return 1; }
+  rec=$(get_state "$(record "$dst")")
+  have=""
+  if [ -e "$dst" ]; then have=$(digest "$dst" 2>/dev/null) || have=unreadable; fi
+  if [ "$have" = "$want" ]; then
+    if [ "$rec" != "$want" ]; then
+      put_state "$(record "$dst")" "$want" || fail "cannot record installation of $dst"
+    fi
+    return 0
+  fi
+  # still what this script installed last?
+  if [ -n "$rec" ]; then
+    if [ -z "$have" ]; then
+      alert "$dst was DELETED from the EFI partition after it was installed"
+    elif [ "$have" != "$rec" ]; then
+      alert "$dst was CHANGED on the EFI partition after it was installed"
+    fi
+  fi
+  need=$(stat -c %s "$src") || { fail "cannot read $src"; return 1; }
+  need=$((need + 16 * 1024 * 1024))
+  avail=$(df --output=avail -B1 "$ESP" | tail -n1 | tr -d ' ')
+  if ! [[ $avail =~ ^[0-9]+$ ]]; then fail "cannot read free space on $ESP"; return 1; fi
+  if [ "$avail" -lt "$need" ]; then
+    fail "not enough space on $ESP for $(basename "$dst") (the existing file, if any, was left as it was)"
+    return 1
+  fi
+  rm -f "$dst.tmp"
+  # write and fsync a temporary file, check it
+  if ! cp "$src" "$dst.tmp" || ! sync "$dst.tmp" || [ "$(digest "$dst.tmp" 2>/dev/null)" != "$want" ]; then
+    rm -f "$dst.tmp"
+    fail "could not write $dst (the existing file, if any, was left as it was)"
+    return 1
+  fi
+  # replace, flush the directory, check again
+  if ! mv -f "$dst.tmp" "$dst" || ! sync -f "$dst" || [ "$(digest "$dst" 2>/dev/null)" != "$want" ]; then
+    rm -f "$dst.tmp"
+    fail "could not install $dst"
+    return 1
+  fi
+  put_state "$(record "$dst")" "$want" || fail "cannot record installation of $dst"
+  CHANGED=$((CHANGED + 1))
+  say "installed $dst"
+  return 0
+}
+
+install_staged() {   # name dst
+  [ -n "${READY[$1]:-}" ] || return 1   # not verified this run: leave the installed file alone
+  install_file "$STAGE/$1" "$2" "${READY[$1]}"
+}
+
+# install text $2 as file $1; the expected digest comes from the text itself
+install_text() {     # dst content
+  local f want
+  want=$(printf '%s' "$2" | digest_stdin) || want=""
+  if [ -z "$want" ]; then fail "cannot compute the digest of the new $1"; return 1; fi
+  if ! f=$(mktemp "$TMP/text.XXXXXX"); then fail "cannot create a temporary file for $1"; return 1; fi
+  if ! printf '%s' "$2" > "$f"; then fail "cannot write the temporary file for $1"; return 1; fi
+  install_file "$f" "$1" "$want"
+}
+
+install_mode() {     # kver num name gtitle
+  local id="ks-$1-$2-$3" entry
+  install_staged "$id.efi" "$DIR/$id.efi" || return 1
+  printf -v entry 'title     Kicksecure | %s\nversion   %s\nsort-key  kicksecure\nefi       /EFI/kicoruki/%s.efi\n' "$4" "$1" "$id"
+  install_text "$ENT/$id.conf" "$entry"
+}
+
+# ================================================================ 1. what is wanted
+# command lines as GRUB passes them
+declare -A CMD
+for m in "${MODES[@]}"; do
+  IFS=';' read -r num name gtitle <<<"$m"
+  c=$(grub_cmdline "$gtitle")
+  [ -n "$c" ] || die "no GRUB menu entry containing '$gtitle' in $GRUBCFG"
+  check_cmdline "$name" "$c" || die "unexpected command line for $name: $c"
+  CMD[$name]=$c
+done
+
+# installed kernels, newest first
+mapfile -t KVERS < <(
+  for v in /boot/vmlinuz-*; do
+    k=${v#/boot/vmlinuz-}
+    if [ -f "/boot/initrd.img-$k" ] && [ -d "/lib/modules/$k" ]; then echo "$k"; fi
+  done | sort -rV)
+[ "${#KVERS[@]}" -gt 0 ] || die "no kernels found in /boot"
+
+declare -A WANT
+for k in "${KVERS[@]}"; do
+  for m in "${MODES[@]}"; do
+    IFS=';' read -r num name gtitle <<<"$m"
+    WANT["ks-$k-$num-$name"]=1
+  done
+done
+
+mkdir -p "$DIR" "$ENT" "$STAGE" "$STATE/installed"
+shopt -s nullglob
+# leftovers of interrupted runs
+rm -f "$DIR"/*.tmp "$ENT"/*.tmp "$ESP/loader"/*.tmp "$STAGE"/*.new "$STATE"/installed/*.new \
+      "$STATE"/*.new || fail "cannot remove leftover temporary files"
+
+# entries, UKIs and staged images that are no longer wanted
+STALE=()
+for f in "$DIR"/ks-*.efi "$ENT"/ks-*.conf "$STAGE"/ks-*; do
+  b=$(basename "$f"); b=${b%.sum}; b=${b%.key}; b=${b%.efi}; b=${b%.conf}
+  [ -n "${WANT[$b]:-}" ] || STALE+=("$f")
+done
+
+prune() {
+  local f
+  for f in "${STALE[@]}"; do
+    if rm -f "$f" "$(record "$f")"; then
+      case $f in "$ESP"/*) CHANGED=$((CHANGED + 1)); say "removed $f" ;; esac
+    else
+      fail "cannot remove $f"
+    fi
+  done
+  STALE=()
+}
+
+# ---------------------------------------------------------------- firmware boot entry
+# our systemd-boot must exist as a firmware boot entry and lead the boot order
+ensure_boot_entry() {
+  local out line num="" active="" order first rest src part disk n path want=${BOOT_LOADER,,}
+  local tab=$'\t' re
+  re="^Boot([0-9A-Fa-f]{4})([* ]) ([^$tab]*)$tab(.*)\$"
+  out=$(efibootmgr 2>/dev/null) || { fail "efibootmgr cannot read the firmware's boot entries"; return 1; }
+  while IFS= read -r line; do
+    [[ $line =~ $re ]] || continue
+    n=${BASH_REMATCH[1]}; path=${BASH_REMATCH[4],,}
+    if [[ $path == *"$want"* ]] && [ "${BASH_REMATCH[3]}" = "$BOOT_LABEL" ] && [ -z "$num" ]; then
+      num=$n; active=${BASH_REMATCH[2]}
+    fi
+  done <<<"$out"
+  order=$(sed -n 's/^BootOrder: *//p' <<<"$out")
+
+  if [ -z "$num" ]; then
+    src=$(findmnt -no SOURCE "$ESP") && part=$(cat "/sys/class/block/${src##*/}/partition") &&
+      disk=$(lsblk -no PKNAME "$src") && [ -n "$disk" ] ||
+      { fail "cannot find the disk and partition number of $ESP for the firmware boot entry"; return 1; }
+    # a new entry goes to the front of the boot order
+    efibootmgr --create --disk "/dev/$disk" --part "$part" --label "$BOOT_LABEL" --loader "$BOOT_LOADER" >/dev/null ||
+      { fail "could not create the firmware boot entry '$BOOT_LABEL'"; return 1; }
+    CHANGED=$((CHANGED + 1))
+    say "created the firmware boot entry '$BOOT_LABEL' and put it first in the boot order"
+  else
+    if [ "$active" != "*" ]; then
+      efibootmgr --bootnum "$num" --active >/dev/null ||
+        { fail "could not activate the firmware boot entry Boot$num"; return 1; }
+      CHANGED=$((CHANGED + 1))
+      say "activated the firmware boot entry Boot$num ('$BOOT_LABEL')"
+    fi
+    first=${order%%,*}
+    if [ "${first,,}" != "${num,,}" ]; then
+      rest=$(printf '%s\n' "$order" | tr ',' '\n' | grep -vixF "$num" | paste -sd, -) || rest=""
+      efibootmgr --bootorder "$num${rest:+,$rest}" >/dev/null ||
+        { fail "could not put the firmware boot entry Boot$num first in the boot order (it is: $order)"; return 1; }
+      CHANGED=$((CHANGED + 1))
+      say "the firmware's boot order began with Boot${first:-nothing}, not with '$BOOT_LABEL' (Boot$num); put it back in front"
+    fi
+  fi
+  return 0
+}
+
+# ================================================================ 2. stage and verify
+# DKMS cannot sign with the TPM key: modules built since the last run are signed here
+if pend=$("$SIGNER" modules --list); then
+  if [ -n "$pend" ]; then
+    npend=$(printf '%s\n' "$pend" | wc -l)
+    if need_pass && "$SIGNER" modules --passphrase-file <(printf '%s' "$PASS"); then
+      say "signed $npend DKMS module file(s)"
+      # the initramfs has its own, unsigned copy of these modules: rebuild it
+      for k in "${KVERS[@]}"; do
+        case $pend in
+          *"/$k/"*)
+            say "rebuilding the initramfs of $k so that it holds the signed modules"
+            dracut --force --quiet "/boot/initrd.img-$k" "$k" ||
+              fail "could not rebuild the initramfs of $k; its copy of the DKMS modules is still the one from before signing. Run: sudo dracut -f /boot/initrd.img-$k $k && sudo kicoruki-build" ;;
+        esac
+      done
+    else
+      fail "$npend DKMS module file(s) are NOT signed. Such modules (for example tirdad) will not load after a reboot"
+    fi
+  fi
+else
+  fail "could not check the signatures of the DKMS modules"
+fi
+
+key=$(printf '%s\n%s\n%s\n' "$(digest "$SDBOOT")" "$(digest "$PEM")" "$SELF" | digest_stdin)
+if ! staged_ok $LOADER_NAME "$key"; then
+  if sign_efi "$SDBOOT" "$TMP/$LOADER_NAME" &&
+     sbverify --cert "$PEM" "$TMP/$LOADER_NAME" >/dev/null &&
+     d=$(digest "$TMP/$LOADER_NAME") &&
+     stage $LOADER_NAME "$TMP/$LOADER_NAME" "$d" "$key"; then
+    :
+  else
+    fail "could not sign systemd-boot"
+  fi
+fi
+
+# one UKI per kernel and mode, rebuilt when an input or this script changed
+for k in "${KVERS[@]}"; do
+  if ! kh=$(cat "/boot/vmlinuz-$k" "/boot/initrd.img-$k" "$STUB" "$PEM" /etc/os-release | digest_stdin); then
+    fail "cannot read the kernel or initramfs of $k"
+    continue
+  fi
+  for m in "${MODES[@]}"; do
+    IFS=';' read -r num name gtitle <<<"$m"
+    n="ks-$k-$num-$name.efi"
+    key=$(printf '%s\n%s\n%s\n' "$SELF" "$kh" "${CMD[$name]}" | digest_stdin)
+    staged_ok "$n" "$key" && continue
+    if build_uki "$k" "${CMD[$name]}" "$TMP/$n" &&
+       sbverify --cert "$PEM" "$TMP/$n" >/dev/null &&
+       d=$(digest "$TMP/$n") &&
+       stage "$n" "$TMP/$n" "$d" "$key"; then
+      :
+    else
+      rm -f "$TMP/$n"
+      fail "could not build ${n%.efi} (the installed one, if any, was left as it was)"
+    fi
+  done
+done
+
+# nothing new could be signed: stop before the approval drops those UKIs
+if [ "$PASS_GIVEN_UP" = 1 ]; then
+  echo "kicoruki-build: FAILED: the signing passphrase was not given, so new boot files or modules could not be signed." >&2
+  echo "kicoruki-build: Nothing was installed. The EFI partition is as it was, so the next boot" >&2
+  echo "kicoruki-build: uses the previous kernel/initramfs and still shows a code." >&2
+  echo "kicoruki-build: Run 'sudo kicoruki-build' from a terminal to sign and install." >&2
+  exit 1
+fi
+
+# ================================================================ 2b. approve (kicoruki-approve)
+APPROVAL=0           # 1: kicoruki-approve is set up
+APPROVAL_PENDING=0   # 1: new approvals were made; older ones are revoked after a complete install
+if [ -x "$APPROVER" ] && [ -d "$APPROVE_CONF" ]; then
+  APPROVAL=1
+  imgs=()
+  for k in "${KVERS[@]}"; do
+    for m in "${MODES[@]}"; do
+      IFS=';' read -r num name gtitle <<<"$m"
+      n="ks-$k-$num-$name.efi"
+      if [ -n "${READY[$n]:-}" ]; then imgs+=("$STAGE/$n"); fi
+    done
+  done
+  [ "${#imgs[@]}" -gt 0 ] || die "no UKI could be built or verified; the EFI partition was left as it was"
+  rc=0
+  # the approval also covers systemd-boot (PCR 4)
+  "$APPROVER" approve --state "$SLIPS_STATE" --loader "$STAGE/$LOADER_NAME" "${imgs[@]}" || rc=$?
+  case $rc in
+    0) ;;
+    3) APPROVAL_PENDING=1 ;;
+    *) echo "kicoruki-build: FAILED: the new UKIs are NOT approved." >&2
+       echo "kicoruki-build: Nothing was installed. The EFI partition is as it was, so the next boot" >&2
+       echo "kicoruki-build: uses the previous kernel/initramfs and still shows a code." >&2
+       echo "kicoruki-build: Run 'sudo kicoruki-build' from a terminal to approve and install." >&2
+       exit 1 ;;
+  esac
+fi
+
+# ================================================================ 3. install
+if [ "$PRUNE_FIRST" = 1 ]; then prune; fi
+
+# approvals first: no UKI on the EFI partition without one
+if [ "$APPROVAL" = 1 ]; then
+  d=$(digest "$SLIPS_STATE") || die "cannot read $SLIPS_STATE"
+  install_file "$SLIPS_STATE" "$SLIPS_ESP" "$d" ||
+    die "cannot install the approvals; no UKI was installed"
+fi
+
+# boot path and default entry before old entries are deleted
+CORE_OK=1
+install_staged "$LOADER_NAME" "$DIR/$LOADER_NAME" || CORE_OK=0
+install_text "$ESP/loader/loader.conf" "$LOADER_CONF" || CORE_OK=0
+IFS=';' read -r num name gtitle <<<"${MODES[0]}"
+install_mode "${KVERS[0]}" "$num" "$name" "$gtitle" || CORE_OK=0
+
+if [ "${#STALE[@]}" -gt 0 ]; then
+  if [ "$CORE_OK" = 1 ]; then
+    prune
+  else
+    say "kept the boot entries of removed kernels, because the new default entry is not fully installed"
+  fi
+fi
+
+# then the other modes and the older kernels
+for k in "${KVERS[@]}"; do
+  for m in "${MODES[@]}"; do
+    [ "$k" = "${KVERS[0]}" ] && [ "$m" = "${MODES[0]}" ] && continue
+    IFS=';' read -r num name gtitle <<<"$m"
+    install_mode "$k" "$num" "$name" "$gtitle" || true
+  done
+done
+
+# our systemd-boot first in the boot order
+if [ "$CORE_OK" = 1 ]; then
+  ensure_boot_entry || true
+else
+  say "left the firmware's boot entries alone, because systemd-boot or the default entry is not fully installed"
+fi
+
+# all installed: revoke the approvals of replaced and removed UKIs
+if [ "$APPROVAL_PENDING" = 1 ]; then
+  if [ "$FAILED" -eq 0 ]; then
+    if "$APPROVER" finalize --state "$SLIPS_STATE" && d=$(digest "$SLIPS_STATE") &&
+       install_file "$SLIPS_STATE" "$SLIPS_ESP" "$d"; then
+      :
+    else
+      fail "could not revoke the older approvals (they stay valid until kicoruki-build runs again)"
+    fi
+  else
+    say "the older approvals stay valid until a run completes without failures"
+  fi
+fi
+
+sync -f "$ESP" || fail "sync of $ESP failed"
+if [ "$CHANGED" -gt 0 ]; then
+  say "$CHANGED change(s); $(df -h --output=avail "$ESP" | tail -n1 | tr -d ' ') free on $ESP"
+fi
+if [ "$FAILED" -gt 0 ]; then
+  echo "kicoruki-build: $FAILED step(s) FAILED. Files that could not be updated were left as they were; check the boot menu before relying on it." >&2
+  exit 1
+fi
+if [ "$ALERTS" -gt 0 ]; then
+  echo "kicoruki-build: $ALERTS boot file(s) had been changed or deleted by something other than this script (restored; see the warnings above)" >&2
+  exit 2
+fi
+exit 0

@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kicoruki <kicoruki@localhost>
+Date: Fri, 25 Dec 2026 22:30:00 +0000
+Subject: [PATCH] soc/intel/skylake: Optionally lock the PLTRST# pad at
+ finalize
+
+PLTRST# (GPP_B13, NF1) also resets the TPM. Software that can switch
+the pad to GPIO mode can pulse the TPM reset without a platform reset
+and then replay PCR measurements.
+
+Add SOC_INTEL_SKYLAKE_LOCK_PLTRST_PAD. The pad lock registers can only
+be written with sideband (SBI) messages, and FSP locks SBI before
+coreboot's finalize by default, so a lock requested from the SMM
+finalize handler does not take effect. With this option FSP is told to
+leave SBI unlocked (PchSbiUnlock); finalize locks GPP_B13 (config and
+TX) and then sets SBILOCK itself. Both are read back and logged.
+---
+ src/soc/intel/skylake/Kconfig    | 15 +++++++++++
+ src/soc/intel/skylake/chip.c     |  3 +++
+ src/soc/intel/skylake/finalize.c | 44 ++++++++++++++++++++++++++++++++
+ 3 files changed, 62 insertions(+)
+
+diff --git a/src/soc/intel/skylake/Kconfig b/src/soc/intel/skylake/Kconfig
+index b9b54b2317..94129beda5 100644
+--- a/src/soc/intel/skylake/Kconfig
++++ b/src/soc/intel/skylake/Kconfig
+@@ -99,6 +99,21 @@ config SOC_INTEL_SKYLAKE_LGA1151_V2
+ 
+ if SOC_INTEL_COMMON_SKYLAKE_BASE
+ 
++config SOC_INTEL_SKYLAKE_LOCK_PLTRST_PAD
++	bool "Lock the PLTRST# pad (GPP_B13) at end of boot"
++	depends on !SOC_INTEL_SKYLAKE_LGA1151_V2
++	help
++	  PLTRST# (GPP_B13, native function 1) also resets the TPM. If the OS
++	  can switch the pad to GPIO mode, it can reset the TPM without a
++	  platform reset and replay PCR measurements.
++
++	  Lock the pad configuration and TX state during finalize. The lock
++	  needs a sideband message, so FSP is told to leave the sideband
++	  interface unlocked and coreboot sets SBILOCK right after the pad
++	  lock instead.
++
++	  Only select this if the board uses GPP_B13 as PLTRST#.
++
+ config MAX_HECI_DEVICES
+ 	int
+ 	default 5
+diff --git a/src/soc/intel/skylake/chip.c b/src/soc/intel/skylake/chip.c
+index c84eb935b9..a92441f436 100644
+--- a/src/soc/intel/skylake/chip.c
++++ b/src/soc/intel/skylake/chip.c
+@@ -399,6 +399,9 @@ void platform_fsp_silicon_init_params_cb(FSPS_UPD *supd)
+ 	 */
+ 	tconfig->PchSbAccessUnlock = soc_disable_heci1_at_pre_boot();
+ 
++	/* Keep SBI usable for the PLTRST# pad lock; finalize sets SBILOCK. */
++	tconfig->PchSbiUnlock = CONFIG(SOC_INTEL_SKYLAKE_LOCK_PLTRST_PAD);
++
+ 	const bool lockdown_by_fsp = get_lockdown_config() == CHIPSET_LOCKDOWN_FSP;
+ 	tconfig->PchLockDownBiosInterface = lockdown_by_fsp;
+ 	params->PchLockDownBiosLock = lockdown_by_fsp;
+diff --git a/src/soc/intel/skylake/finalize.c b/src/soc/intel/skylake/finalize.c
+index a6a451364d..16e2eac77c 100644
+--- a/src/soc/intel/skylake/finalize.c
++++ b/src/soc/intel/skylake/finalize.c
+@@ -16,6 +16,7 @@
+ #include <intelblocks/pmclib.h>
+ #include <intelblocks/tco.h>
+ #include <intelblocks/thermal.h>
++#include <soc/gpio.h>
+ #include <soc/me.h>
+ #include <soc/p2sb.h>
+ #include <soc/pci_devs.h>
+@@ -90,6 +91,45 @@ static void soc_lockdown(struct device *dev)
+ 		cpu_lt_lock_memory();
+ }
+ 
++#define P2SBC			0xe0
++#define  P2SBC_SBILOCK		(1U << 31)
++
++/*
++ * Lock the PLTRST# pad, then lock the sideband interface (SBI). The pad
++ * lock registers can only be written with sideband messages, which is
++ * why FSP leaves SBI unlocked when this option is set. The lock bits
++ * read back through the PCR window.
++ */
++static void lock_pltrst_pad(void)
++{
++	const pci_devfn_t p2sb = PCI_DEV(0, PCI_SLOT(PCH_DEVFN_P2SB),
++					 PCI_FUNC(PCH_DEVFN_P2SB));
++	/* GPP_B is group 1 of community 0: its lock pair follows GPP_A's */
++	const uint16_t lock = PAD_CFG_LOCK_OFFSET + 2 * sizeof(uint32_t);
++	const uint32_t bit = 1U << (GPP_B13 - GPP_B0);
++	uint32_t p2sbc;
++
++	p2sb_unhide();
++
++	p2sbc = pci_s_read_config32(p2sb, P2SBC);
++	printk(BIOS_DEBUG, "PLTRST# lock: P2SBC 0x%08x before (SBILOCK %s)\n",
++	       p2sbc, (p2sbc & P2SBC_SBILOCK) ? "set" : "clear");
++
++	if (gpio_lock_pad(GPP_B13, GPIO_LOCK_FULL))
++		printk(BIOS_ERR, "PLTRST# lock: gpio_lock_pad() failed\n");
++
++	pci_s_write_config32(p2sb, P2SBC, p2sbc | P2SBC_SBILOCK);
++	p2sbc = pci_s_read_config32(p2sb, P2SBC);
++
++	p2sb_hide();
++
++	printk(BIOS_INFO, "PLTRST# pad (GPP_B13): config %s, TX %s, SBILOCK %s\n",
++	       (pcr_read32(PID_GPIOCOM0, lock) & bit) ? "locked" : "UNLOCKED",
++	       (pcr_read32(PID_GPIOCOM0, lock + sizeof(uint32_t)) & bit) ?
++	       "locked" : "UNLOCKED",
++	       (p2sbc & P2SBC_SBILOCK) ? "set" : "CLEAR");
++}
++
+ static void soc_finalize(void *unused)
+ {
+ 	struct device *dev;
+@@ -105,6 +145,10 @@ static void soc_finalize(void *unused)
+ 	pch_finalize_script(dev);
+ 
+ 	soc_lockdown(dev);
++
++	if (CONFIG(SOC_INTEL_SKYLAKE_LOCK_PLTRST_PAD))
++		lock_pltrst_pad();
++
+ 	apm_control(APM_CNT_FINALIZE);
+ 
+ 	/* Indicate finalize step with post code */

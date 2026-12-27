@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kicoruki <kicoruki@localhost>
+Date: Fri, 25 Dec 2026 22:30:00 +0000
+Subject: [PATCH] security/lockdown: Allow write-protecting one named FMAP
+ region
+
+Add BOOTMEDIA_LOCK_FMAP_REGION as a further choice for what the
+controller lock covers. It write-protects the single FMAP region named
+by BOOTMEDIA_LOCK_FMAP_REGION_NAME (default "RO_LOCKED") and works
+without VBOOT.
+
+A board layout puts FMAP and COREBOOT inside that region. Regions
+outside of it (such as RW_MRC_CACHE and SMMSTORE) stay writable, so
+memory training data and UEFI variables keep working while the firmware
+code cannot be rewritten from the running system.
+---
+ src/security/lockdown/Kconfig    | 16 ++++++++++++++++
+ src/security/lockdown/lockdown.c | 11 +++++++++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/src/security/lockdown/Kconfig b/src/security/lockdown/Kconfig
+index 22e97c68b2..2a6c5bbd26 100644
+--- a/src/security/lockdown/Kconfig
++++ b/src/security/lockdown/Kconfig
+@@ -85,8 +85,24 @@ config BOOTMEDIA_LOCK_TOPSWAP
+ 	  COREBOOT regions will remain a read-only golden copy, which you can
+ 	  then revert to by resetting CMOS.
+ 
++config BOOTMEDIA_LOCK_FMAP_REGION
++	bool "Write-protect a named FMAP region"
++	depends on BOOTMEDIA_LOCK_CONTROLLER
++	help
++	  Select this if you want to write-protect only one FMAP region,
++	  named by BOOTMEDIA_LOCK_FMAP_REGION_NAME, without using VBOOT.
++	  Put FMAP and COREBOOT inside that region. Everything outside of it
++	  (e.g. RW_MRC_CACHE, SMMSTORE) stays writable.
++
+ endchoice
+ 
++config BOOTMEDIA_LOCK_FMAP_REGION_NAME
++	string "FMAP region to write-protect"
++	depends on BOOTMEDIA_LOCK_FMAP_REGION
++	default "RO_LOCKED"
++	help
++	  Name of the FMAP region that is write-protected by the controller.
++
+ config BOOTMEDIA_LOCK_IN_VERSTAGE
+ 	depends on BOOTMEDIA_LOCK_WPRO_VBOOT_RO
+ 	bool "Lock boot media down in verstage"
+diff --git a/src/security/lockdown/lockdown.c b/src/security/lockdown/lockdown.c
+index 6a75111f6b..bb838b5369 100644
+--- a/src/security/lockdown/lockdown.c
++++ b/src/security/lockdown/lockdown.c
+@@ -30,6 +30,9 @@ void boot_device_security_lockdown(void)
+ 		} else if (CONFIG(BOOTMEDIA_LOCK_TOPSWAP)) {
+ 			printk(BIOS_DEBUG, "'COREBOOT + BOOTBLOCK'");
+ 			lock_type = CTRLR_WP;
++		} else if (CONFIG(BOOTMEDIA_LOCK_FMAP_REGION)) {
++			printk(BIOS_DEBUG, "'FMAP region'");
++			lock_type = CTRLR_WP;
+ 		}
+ 		printk(BIOS_DEBUG, " using CTRL...\n");
+ 	} else {
+@@ -53,6 +56,14 @@ void boot_device_security_lockdown(void)
+ 			printk(BIOS_ERR, "BM-LOCKDOWN: Could not find region 'COREBOOT'\n");
+ 		else
+ 			rdev = &dev;
++#if CONFIG(BOOTMEDIA_LOCK_FMAP_REGION)
++	} else if (CONFIG(BOOTMEDIA_LOCK_FMAP_REGION)) {
++		if (fmap_locate_area_as_rdev(CONFIG_BOOTMEDIA_LOCK_FMAP_REGION_NAME, &dev) < 0)
++			printk(BIOS_ERR, "BM-LOCKDOWN: Could not find region '%s'\n",
++			       CONFIG_BOOTMEDIA_LOCK_FMAP_REGION_NAME);
++		else
++			rdev = &dev;
++#endif
+ 	} else {
+ 		rdev = boot_device_ro();
+ 	}

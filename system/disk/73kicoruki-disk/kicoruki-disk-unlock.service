@@ -1,0 +1,21 @@
+[Unit]
+Description=Open the disk with the daily passphrase and the TPM, or a recovery key
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+ConditionPathExists=/etc/kicoruki/disk/config
+# after the boot code is on the screen, before the standard disk prompt
+After=kicoruki-tpm-slips.service kicoruki-code-first.service systemd-udev-trigger.service
+Wants=kicoruki-tpm-slips.service cryptsetup-pre.target
+Before=cryptsetup-pre.target
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/kicoruki-disk-unlock
+# waiting for the passphrase has no time limit, like the standard prompt
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=initrd.target

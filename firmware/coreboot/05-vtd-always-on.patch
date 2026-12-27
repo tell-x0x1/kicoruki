@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kicoruki <kicoruki@localhost>
+Date: Fri, 25 Dec 2026 22:30:00 +0000
+Subject: [PATCH] soc/intel/skylake: Keep VT-d on regardless of the "vtd"
+ option
+
+soc_vtd_enabled() read the "vtd" option. With the UEFI variable store
+that option lives in SMMSTORE, which stays writable, so whoever can
+write it could switch the IOMMU off for the next boot.
+
+Enable VT-d whenever the hardware supports it and remove the option
+from the sklkbl_thinkpad setup menu.
+---
+ src/mainboard/lenovo/sklkbl_thinkpad/cfr.c | 1 -
+ src/soc/intel/skylake/systemagent.c        | 7 ++++---
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/src/mainboard/lenovo/sklkbl_thinkpad/cfr.c b/src/mainboard/lenovo/sklkbl_thinkpad/cfr.c
+index 5585d1567b..90568d4a21 100644
+--- a/src/mainboard/lenovo/sklkbl_thinkpad/cfr.c
++++ b/src/mainboard/lenovo/sklkbl_thinkpad/cfr.c
+@@ -40,7 +40,6 @@ static struct sm_obj_form system = {
+ 		&pciexp_l1ss,
+ 		&pciexp_speed,
+ 		&s0ix_enable,
+-		&vtd,
+ 		NULL
+ 	},
+ };
+diff --git a/src/soc/intel/skylake/systemagent.c b/src/soc/intel/skylake/systemagent.c
+index 20772f73e7..36b0dcd6dc 100644
+--- a/src/soc/intel/skylake/systemagent.c
++++ b/src/soc/intel/skylake/systemagent.c
+@@ -19,9 +19,10 @@
+ 
+ bool soc_vtd_enabled(void)
+ {
+-	const unsigned int vtd = get_uint_option("vtd", 1);
+-	if (!vtd)
+-		return false;
++	/*
++	 * VT-d is not runtime-configurable: the option store lives in the
++	 * writable SMMSTORE region, so it must not be able to disable the IOMMU.
++	 */
+ 	struct device *const root_dev = pcidev_path_on_root(SA_DEVFN_ROOT);
+ 	return root_dev &&
+ 		!(pci_read_config32(root_dev, CAPID0_A) & VTD_DISABLE);

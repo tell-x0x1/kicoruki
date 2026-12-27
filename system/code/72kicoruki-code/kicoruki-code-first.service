@@ -1,0 +1,17 @@
+[Unit]
+Description=Boot code from the TPM (first code)
+DefaultDependencies=no
+ConditionPathExists=/etc/initrd-release
+# PCR 11 must already hold the "enter-initrd" phase; the approvals are for that state
+After=systemd-pcrphase-initrd.service tpm2.target systemd-udev-trigger.service systemd-modules-load.service kicoruki-tpm-slips.service
+Wants=cryptsetup-pre.target kicoruki-tpm-slips.service
+Before=cryptsetup-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/kicoruki-code-show first
+TimeoutStartSec=60
+
+[Install]
+WantedBy=initrd.target

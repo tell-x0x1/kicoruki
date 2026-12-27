@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kicoruki <kicoruki@localhost>
+Date: Fri, 25 Dec 2026 22:30:00 +0000
+Subject: [PATCH] UefiPayloadPkg/EcAcpiBatteryStatusDxe: Fix ThinkPad battery
+ state bits
+
+The ThinkPad H8 EC stores battery 0 state at EC RAM 0x38 with the
+state nibble in bits 0-3, charging in bit 5, discharging in bit 6 and
+present in bit 7 (see coreboot src/ec/lenovo/h8/acpi/battery.asl).
+The driver used bits 0-2, so it read part of the state nibble and
+reported the battery as charging without AC attached.
+---
+ UefiPayloadPkg/EcAcpiBatteryStatusDxe/ThinkPadEc.c | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/UefiPayloadPkg/EcAcpiBatteryStatusDxe/ThinkPadEc.c b/UefiPayloadPkg/EcAcpiBatteryStatusDxe/ThinkPadEc.c
+index 60d58b1..be1d035 100644
+--- a/UefiPayloadPkg/EcAcpiBatteryStatusDxe/ThinkPadEc.c
++++ b/UefiPayloadPkg/EcAcpiBatteryStatusDxe/ThinkPadEc.c
+@@ -19,11 +19,12 @@
+ #define THINKPAD_ECRAM_BATTERY_CAP    0xa0  // Battery capacity (PAGE 0x00)
+ 
+ //
+-// ThinkPad Battery State Bits (at offset 0x38)
++// ThinkPad Battery State Bits (at offset 0x38), as in the H8 EC ACPI code:
++// bits 0-3 B0ST (state), bit 4 reserved, bit 5 B0CH, bit 6 B0DI, bit 7 B0PR
+ //
+-#define THINKPAD_B0PR  BIT0  // Battery 0 present
+-#define THINKPAD_B0CH  BIT1  // Battery 0 charging
+-#define THINKPAD_B0DI  BIT2  // Battery 0 discharging
++#define THINKPAD_B0CH  BIT5  // Battery 0 charging
++#define THINKPAD_B0DI  BIT6  // Battery 0 discharging
++#define THINKPAD_B0PR  BIT7  // Battery 0 present
+ 
+ //
+ // ThinkPad Battery Capacity Offsets (when PAGE = 0x00)

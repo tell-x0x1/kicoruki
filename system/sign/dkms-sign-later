@@ -1,0 +1,6 @@
+#!/bin/sh
+# DKMS's "sign_file" program while the signing key is in the TPM.
+# Called as: dkms-sign-later <hash> <key> <certificate> <module>
+# Leaves the module unsigned; kicoruki-build signs it at its next run.
+echo "kicoruki-sign: $(basename "${4:-module}") is left unsigned for now; 'sudo kicoruki-build' signs it" >&2
+exit 0

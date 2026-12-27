@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kicoruki <kicoruki@localhost>
+Date: Fri, 25 Dec 2026 22:30:00 +0000
+Subject: [PATCH] UefiPayloadPkg: Leave the TPM pages out of the setup menu
+
+Tcg2ConfigDxe and TcgConfigDxe only publish setup pages: TPM device
+selection, physical presence requests (clear, PCR bank changes, EPS
+change) and the PPI and ACPI table revisions. Do not build them into
+the payload.
+
+Measurements are not affected. Tcg2Dxe, the driver that records into
+the TPM, takes the device type from the bootloader and reads
+PcdTpm2AcpiTableRev from the TCG2_VERSION variable or its default; it
+does not depend on these drivers.
+---
+ UefiPayloadPkg/UefiPayloadPkg.dsc | 9 ---------
+ UefiPayloadPkg/UefiPayloadPkg.fdf | 2 --
+ 2 files changed, 11 deletions(-)
+
+diff --git a/UefiPayloadPkg/UefiPayloadPkg.dsc b/UefiPayloadPkg/UefiPayloadPkg.dsc
+index 862141e..0f83d34 100644
+--- a/UefiPayloadPkg/UefiPayloadPkg.dsc
++++ b/UefiPayloadPkg/UefiPayloadPkg.dsc
+@@ -1521,19 +1521,10 @@
+       NULL|SecurityPkg/Library/HashInstanceLibSha512/HashInstanceLibSha512.inf
+       NULL|SecurityPkg/Library/HashInstanceLibSm3/HashInstanceLibSm3.inf
+   }
+-  SecurityPkg/Tcg/Tcg2Config/Tcg2ConfigDxe.inf {
+-    <LibraryClasses>
+-#    Tpm2DeviceLib|SecurityPkg/Library/Tpm2DeviceLibRouter/Tpm2DeviceLibRouterDxe.inf //Modif H.E Avoid Hang Tcg2config
+-    Tpm2DeviceLib|SecurityPkg/Library/Tpm2DeviceLibTcg2/Tpm2DeviceLibTcg2.inf
+-  }
+   SecurityPkg/Tcg/TcgDxe/TcgDxe.inf {
+     <LibraryClasses>
+       Tpm12DeviceLib|SecurityPkg/Library/Tpm12DeviceLibDTpm/Tpm12DeviceLibDTpm.inf
+   }
+-   SecurityPkg/Tcg/TcgConfigDxe/TcgConfigDxe.inf {
+-    <LibraryClasses>
+-    Tpm12DeviceLib|SecurityPkg/Library/Tpm12DeviceLibTcg/Tpm12DeviceLibTcg.inf
+-  }
+ 
+ !endif
+ 
+diff --git a/UefiPayloadPkg/UefiPayloadPkg.fdf b/UefiPayloadPkg/UefiPayloadPkg.fdf
+index 2f8c253..91071db 100644
+--- a/UefiPayloadPkg/UefiPayloadPkg.fdf
++++ b/UefiPayloadPkg/UefiPayloadPkg.fdf
+@@ -455,9 +455,7 @@ INF MdeModulePkg/Bus/Sd/SdDxe/SdDxe.inf
+ #
+ !if $(TPM_ENABLE) == TRUE
+ INF  SecurityPkg/Tcg/TcgDxe/TcgDxe.inf
+-INF  SecurityPkg/Tcg/TcgConfigDxe/TcgConfigDxe.inf
+ INF  SecurityPkg/Tcg/Tcg2Dxe/Tcg2Dxe.inf
+-INF  SecurityPkg/Tcg/Tcg2Config/Tcg2ConfigDxe.inf
+ !endif
+ 
+ #

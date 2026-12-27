@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kicoruki <kicoruki@localhost>
+Date: Fri, 25 Dec 2026 22:30:00 +0000
+Subject: [PATCH] security/tpm: Optionally disable the TPM2 platform hierarchy
+
+The TPM2 platform hierarchy has an empty authorization value unless
+firmware sets one. On boards without vboot/depthcharge nothing disables
+it, so any software running after coreboot can use it, for example to
+change the PCR bank allocation, to clear the TPM, or to disable other
+hierarchies.
+
+Add TPM2_DISABLE_PLATFORM_HIERARCHY. It sends TPM2_HierarchyControl
+(phEnable = NO) on entry to BS_PAYLOAD_BOOT, after the payload has been
+loaded and measured, and on entry to BS_OS_RESUME, because the
+TPM2_Startup(STATE) on the S3 resume path enables the hierarchy again.
+
+Operations that need the platform hierarchy fail afterwards, including
+PCR bank changes and TPM clear requests processed by the payload.
+---
+ src/security/tpm/Kconfig                   | 16 ++++++++++
+ src/security/tpm/Makefile.mk               |  2 ++
+ src/security/tpm/tspi/platform_hierarchy.c | 36 ++++++++++++++++++++++
+ 3 files changed, 54 insertions(+)
+ create mode 100644 src/security/tpm/tspi/platform_hierarchy.c
+
+diff --git a/src/security/tpm/Kconfig b/src/security/tpm/Kconfig
+index 4a3ea9059d..c3acbf360d 100644
+--- a/src/security/tpm/Kconfig
++++ b/src/security/tpm/Kconfig
+@@ -69,6 +69,22 @@ config TPM_STARTUP_IGNORE_POSTINIT
+ 	  or VBOOT on the Intel Arrandale processor, which issues a
+ 	  CPU-only reset during the romstage.
+ 
++config TPM2_DISABLE_PLATFORM_HIERARCHY
++	bool "Disable the TPM2 platform hierarchy before booting the payload"
++	default n
++	depends on TPM2 && !CHROMEOS
++	help
++	  The TPM2 platform hierarchy has an empty authorization value unless
++	  firmware sets one, so any software running after coreboot can use
++	  it, for example to change the PCR bank allocation or to clear the
++	  TPM. Disable it (TPM2_HierarchyControl, phEnable = NO) right before
++	  the payload is started and, because every TPM2_Startup enables it
++	  again, before resuming the OS from S3.
++
++	  Operations that need the platform hierarchy will fail afterwards,
++	  including PCR bank changes and TPM clear requests handled by the
++	  payload, for example through the physical presence interface.
++
+ config TPM_MEASURED_BOOT
+ 	bool "Enable Measured Boot"
+ 	default n
+diff --git a/src/security/tpm/Makefile.mk b/src/security/tpm/Makefile.mk
+index fe16192ff6..daa8c70691 100644
+--- a/src/security/tpm/Makefile.mk
++++ b/src/security/tpm/Makefile.mk
+@@ -54,6 +54,8 @@ bootblock-y += tspi/tspi.c
+ verstage-$(CONFIG_VBOOT) += tspi/tspi.c
+ postcar-y += tspi/tspi.c
+ 
++ramstage-$(CONFIG_TPM2_DISABLE_PLATFORM_HIERARCHY) += tspi/platform_hierarchy.c
++
+ endif # CONFIG_TPM2
+ 
+ ifeq ($(CONFIG_TPM_MEASURED_BOOT),y)
+diff --git a/src/security/tpm/tspi/platform_hierarchy.c b/src/security/tpm/tspi/platform_hierarchy.c
+new file mode 100644
+index 0000000000..404fb94774
+--- /dev/null
++++ b/src/security/tpm/tspi/platform_hierarchy.c
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <bootstate.h>
++#include <console/console.h>
++#include <security/tpm/tss.h>
++
++/*
++ * The platform hierarchy has an empty authorization value unless firmware sets
++ * one, so anything running after coreboot could use it. Disable it before
++ * handing over control. Every TPM2_Startup enables it again, so do this on the
++ * normal boot path right before the payload is started, and on the S3 resume
++ * path right before jumping to the OS waking vector.
++ */
++static void disable_platform_hierarchy(void *unused)
++{
++	tpm_result_t rc;
++
++	rc = tlcl_lib_init();
++	if (rc != TPM_SUCCESS) {
++		printk(BIOS_ERR, "TPM: tlcl_lib_init() failed: %#x\n", rc);
++		return;
++	}
++
++	/* In case both families are enabled, but TPM1 is in use. */
++	if (tlcl_get_family() != TPM_2)
++		return;
++
++	rc = tlcl2_disable_platform_hierarchy();
++	if (rc != TPM_SUCCESS)
++		printk(BIOS_ERR, "TPM: Disabling the platform hierarchy failed: %#x\n", rc);
++	else
++		printk(BIOS_INFO, "TPM: Platform hierarchy disabled\n");
++}
++
++BOOT_STATE_INIT_ENTRY(BS_PAYLOAD_BOOT, BS_ON_ENTRY, disable_platform_hierarchy, NULL);
++BOOT_STATE_INIT_ENTRY(BS_OS_RESUME, BS_ON_ENTRY, disable_platform_hierarchy, NULL);

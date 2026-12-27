@@ -1,0 +1,644 @@
+#!/usr/bin/env python3
+"""kicoruki-sign: a signing key inside the TPM, for boot programs and kernel modules.
+
+On disk there is only a blob that this TPM can use, and only with the signing passphrase.
+It signs systemd-boot, the UKIs and DKMS modules. Independent of kicoruki-approve: own
+directory (/etc/kicoruki/sign), own passphrase.
+
+Commands (as root):
+  setup                          create the key and its certificate. Asks for a new
+                                 signing passphrase.
+  status                         what is set up, whether the certificate is trusted in this
+                                 boot, and which DKMS modules still need a signature
+  trusted                        exit 0 if the certificate is trusted in this boot
+  selftest                       asks for the passphrase and signs copies of systemd-boot and
+                                 of one DKMS module in memory, to show that signing works on
+                                 this machine. Changes nothing.
+  remove                         delete the key blob and the certificate from this machine
+  check   --passphrase-file F    is this the signing passphrase? exit 0: yes, exit 2: no
+  pe      --passphrase-file F IN OUT
+                                 sign EFI program IN, write OUT, verify the result
+  modules --list                 print DKMS modules that lack a valid signature by this key
+  modules --passphrase-file F    sign them
+
+kicoruki-build calls check, pe and modules and hands the passphrase on through a pipe.
+Needs the package tpm2-openssl.
+"""
+import base64
+import getpass
+import glob
+import gzip
+import hashlib
+import lzma
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+CONF = os.environ.get("KICORUKI_SIGN_DIR", "/etc/kicoruki/sign")
+DKMS_TREE = os.environ.get("KICORUKI_SIGN_DKMS", "/var/lib/dkms")
+MODROOT = os.environ.get("KICORUKI_SIGN_MODULES", "/lib/modules")
+EFIVARS = os.environ.get("KICORUKI_SIGN_EFIVARS", "/sys/firmware/efi/efivars")
+SIGNFILE = os.environ.get("KICORUKI_SIGN_SIGNFILE")           # only for tests
+FLUSH = bool(os.environ.get("KICORUKI_SIGN_FLUSH"))            # only for a TPM without resource manager
+MINLEN = 16
+
+KEY = os.path.join(CONF, "sign.key")       # the blob, in the form OpenSSL's TPM plug-in reads
+CRT = os.path.join(CONF, "sign.crt")       # certificate, PEM
+DER = os.path.join(CONF, "sign.der")       # certificate, DER
+OSSL = os.path.join(CONF, "sign-openssl.cnf")
+
+# storage parent: the standard one that the TPM re-derives at each use (never stored)
+PARENT_ATTRS = "restricted|decrypt|fixedtpm|fixedparent|sensitivedataorigin|userwithauth|noda"
+# the signing key: cannot leave this TPM, needs its password, exempt from the lockout
+# (a mistyped passphrase must not block signing for hours)
+KEY_ATTRS = "sign|fixedtpm|fixedparent|sensitivedataorigin|userwithauth|noda"
+OSSL_TEXT = """# used only by kicoruki-sign: lets OpenSSL use a key that the TPM holds
+openssl_conf = init
+[init]
+providers = provs
+[provs]
+default = default_sect
+tpm2 = tpm2_sect
+[default_sect]
+activate = 1
+[tpm2_sect]
+activate = 1
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = kicoruki-sign TPM signing key
+[ext]
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+basicConstraints = critical,CA:TRUE
+"""
+MAGIC = b"~Module signature appended~\n"
+DB_VAR = "db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"       # the firmware's allowed list
+
+
+class Fail(Exception):
+    pass
+
+
+def say(msg):
+    print(f"kicoruki-sign: {msg}", file=sys.stderr)
+
+
+def run(cmd, env=None, input=None, check=True, detach=False):
+    try:
+        res = subprocess.run(cmd, capture_output=True, env=env, input=input, start_new_session=detach)
+    except FileNotFoundError:
+        raise Fail(f"{cmd[0]} is not installed")
+    if check and res.returncode != 0:
+        err = res.stderr.decode(errors="replace")
+        if "authorization failure" in err:
+            raise Fail("wrong passphrase: the TPM refused to sign")
+        lines = [l for l in err.strip().splitlines() if "esys" not in l.lower()]
+        raise Fail(f"{os.path.basename(cmd[0])} failed: {(lines or ['no message'])[-1]}")
+    return res
+
+
+def tpm_env():
+    """Environment in which OpenSSL can use the TPM-held key."""
+    env = dict(os.environ)
+    env["OPENSSL_CONF"] = OSSL
+    return env
+
+
+def flush():
+    if FLUSH:
+        for kind in ("-t", "-l", "-s"):
+            subprocess.run(["tpm2_flushcontext", kind], capture_output=True)
+
+
+def password(passphrase):
+    """The key's password: the first 32 hex digits of SHA-256(passphrase), as text."""
+    return hashlib.sha256(passphrase.encode()).hexdigest()[:32]
+
+
+def read_passfile(path):
+    if not path:
+        raise Fail("this command needs --passphrase-file")
+    with open(path) as f:
+        return f.read().rstrip("\n")
+
+
+class Work:
+    """A private directory in RAM (/run) for the password file and scratch files."""
+
+    def __init__(self, pw=None):
+        self.dir = tempfile.mkdtemp(prefix="kicoruki-sign.", dir="/run" if os.path.isdir("/run") else None)
+        self.pw = None
+        if pw is not None:
+            self.pw = self.path("pass")
+            fd = os.open(self.pw, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(pw)
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def close(self):
+        if self.pw and os.path.exists(self.pw):
+            with open(self.pw, "r+b") as f:
+                f.write(b"\0" * 32)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def is_set_up():
+    return all(os.path.exists(p) for p in (KEY, CRT, DER, OSSL))
+
+
+def need_setup():
+    if not is_set_up():
+        raise Fail(f"not set up: {KEY} is missing (run 'kicoruki-sign setup')")
+
+
+# ----------------------------------------------------------------- the key file
+def der_len(n):
+    if n < 0x80:
+        return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(b)]) + b
+
+
+def der(tag, body):
+    return bytes([tag]) + der_len(len(body)) + body
+
+
+def tss2_pem(pub, priv):
+    """The key blob in the 'TSS2 PRIVATE KEY' form: parent = the owner's standard storage key,
+    which the TPM re-derives at each use; the key needs a password."""
+    oid = bytes.fromhex("0606678105" "0a0103")                       # 2.23.133.10.1.3, a loadable key
+    body = (oid + der(0xA0, der(0x01, b"\x00"))                       # emptyAuth = FALSE
+            + der(0x02, bytes.fromhex("40000001"))                    # parent: owner hierarchy
+            + der(0x04, pub) + der(0x04, priv))
+    b64 = base64.b64encode(der(0x30, body)).decode()
+    lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+    return "-----BEGIN TSS2 PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END TSS2 PRIVATE KEY-----\n"
+
+
+def trial_signature(work, key=None, crt=None):
+    """True if the TPM signs with the password in work.pw and the certificate verifies it."""
+    key, crt = key or KEY, crt or CRT
+    data, sig, pub = work.path("trial"), work.path("trial.sig"), work.path("trial.pub")
+    with open(data, "wb") as f:
+        f.write(os.urandom(32))
+    flush()
+    res = run(["openssl", "dgst", "-sha256", "-sign", key, "-passin", "file:" + work.pw, "-out", sig, data],
+              env=tpm_env(), check=False)
+    flush()
+    if res.returncode != 0:
+        err = res.stderr.decode(errors="replace")
+        if "authorization" in err.lower() or "auth" in err.lower():
+            return False
+        lines = [l for l in err.strip().splitlines() if "esys" not in l.lower()]
+        raise Fail("the TPM did not sign: " + (lines or ["no message"])[-1])
+    run(["openssl", "x509", "-in", crt, "-noout", "-pubkey", "-out", pub])
+    return run(["openssl", "dgst", "-sha256", "-verify", pub, "-signature", sig, data], check=False).returncode == 0
+
+
+# ----------------------------------------------------------------- trust
+def cert_der():
+    with open(DER, "rb") as f:
+        return f.read()
+
+
+def trusted():
+    """Is the certificate on the firmware's allowed list?"""
+    try:
+        with open(os.path.join(EFIVARS, DB_VAR), "rb") as f:
+            return cert_der() in f.read()
+    except OSError:
+        return False
+
+
+# ----------------------------------------------------------------- modules
+def unpack(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    if path.endswith(".xz"):
+        return lzma.decompress(raw), ".xz"
+    if path.endswith(".gz"):
+        return gzip.decompress(raw), ".gz"
+    if path.endswith(".zst"):
+        return run(["zstd", "-d", "-q", "-c", path]).stdout, ".zst"
+    return raw, ""
+
+
+def split_signature(mod):
+    """(body, signature or None) of a module image."""
+    if not mod.endswith(MAGIC) or len(mod) < len(MAGIC) + 12:
+        return mod, None
+    info = mod[-len(MAGIC) - 12:-len(MAGIC)]
+    (siglen,) = struct.unpack(">I", info[8:12])
+    end = len(mod) - len(MAGIC) - 12
+    if siglen == 0 or siglen > end:
+        return mod, None
+    return mod[:end - siglen], mod[end - siglen:end]
+
+
+def signed_by_us(work, mod):
+    body, sig = split_signature(mod)
+    if sig is None:
+        return False
+    with open(work.path("m.body"), "wb") as f:
+        f.write(body)
+    with open(work.path("m.sig"), "wb") as f:
+        f.write(sig)
+    env = {k: v for k, v in os.environ.items() if k != "OPENSSL_CONF"}
+    return run(["openssl", "cms", "-verify", "-binary", "-inform", "DER", "-in", work.path("m.sig"),
+                "-content", work.path("m.body"), "-certfile", CRT, "-nointern", "-noverify",
+                "-out", os.devnull], env=env, check=False).returncode == 0
+
+
+def module_files():
+    """DKMS-built modules: the copies in DKMS's own tree and the installed ones."""
+    seen, out = set(), []
+    pats = [os.path.join(DKMS_TREE, "*", "*", "*", "*", "module", "*.ko*"),
+            os.path.join(MODROOT, "*", "updates", "dkms", "*.ko*")]
+    for pat in pats:
+        for p in sorted(glob.glob(pat)):
+            real = os.path.realpath(p)
+            if real in seen or not os.path.isfile(real):
+                continue
+            if not real.endswith((".ko", ".ko.xz", ".ko.gz", ".ko.zst")):
+                continue
+            seen.add(real)
+            out.append(real)
+    return out
+
+
+def kernel_of(path):
+    """Kernel version a module file was built for, from its place in the tree."""
+    # .../<kernel>/updates/dkms/x.ko  and  .../<module>/<version>/<kernel>/<arch>/module/x.ko
+    return path.split(os.sep)[-4]
+
+
+def sign_file_for(kver):
+    if SIGNFILE:
+        return SIGNFILE
+    base = kver.split("-")[0].split("+")[0]
+    short = ".".join(base.split(".")[:2])
+    for c in (f"/usr/lib/linux-kbuild-{short}/scripts/sign-file",
+              f"{MODROOT}/{kver}/build/scripts/sign-file",
+              f"/usr/src/linux-headers-{kver}/scripts/sign-file"):
+        if os.access(c, os.X_OK):
+            return c
+    raise Fail(f"the kernel's sign-file program for {kver} was not found (is linux-kbuild / the headers package installed?)")
+
+
+def sig_hash_for(kver):
+    try:
+        with open(f"{MODROOT}/{kver}/build/.config") as f:
+            for line in f:
+                if line.startswith("CONFIG_MODULE_SIG_HASH="):
+                    return line.split("=", 1)[1].strip().strip('"') or "sha256"
+    except OSError:
+        pass
+    return "sha256"
+
+
+def pending_modules(work):
+    out = []
+    for p in module_files():
+        try:
+            mod, _ = unpack(p)
+        except (OSError, lzma.LZMAError, EOFError, Fail):
+            out.append(p)
+            continue
+        if not signed_by_us(work, mod):
+            out.append(p)
+    return out
+
+
+def sign_module(work, path, install=True):
+    mod, suffix = unpack(path)
+    body, sig = split_signature(mod)
+    while sig is not None:                              # drop signatures of other keys
+        body, sig = split_signature(body)
+    kver = kernel_of(path)
+    plain = work.path("mod.ko")
+    with open(plain, "wb") as f:
+        f.write(body)
+    env = tpm_env()
+    with open(work.pw) as f:
+        env["KBUILD_SIGN_PIN"] = f.read()
+    flush()
+    run([sign_file_for(kver), sig_hash_for(kver), KEY, CRT, plain], env=env)
+    flush()
+    with open(plain, "rb") as f:
+        signed = f.read()
+    if not signed_by_us(work, signed) or split_signature(signed)[0] != body:
+        raise Fail(f"the new signature on {os.path.basename(path)} does not verify")
+    if not install:
+        return
+    # compress the way the kernel's own build does, which both the kernel and kmod can read
+    if suffix == ".xz":
+        run(["xz", "--check=crc32", "--lzma2=dict=1MiB", "-f", plain])
+    elif suffix == ".gz":
+        run(["gzip", "-9", "-f", plain])
+    elif suffix == ".zst":
+        run(["zstd", "-q", "-f", "-T0", "-19", "--rm", plain])
+    st = os.stat(path)
+    new = path + ".kicoruki-sign.new"
+    shutil.copyfile(plain + suffix, new)
+    os.chmod(new, st.st_mode & 0o7777)
+    os.chown(new, st.st_uid, st.st_gid)
+    with open(new, "rb") as f:
+        os.fsync(f.fileno())
+    os.replace(new, path)
+
+
+# ----------------------------------------------------------------- commands
+def cmd_setup(passfile=None):
+    if any(os.path.exists(p) for p in (KEY, CRT, DER)):
+        raise Fail(f"a signing key is already set up in {CONF}. Nothing was changed.")
+    for tool in ("tpm2_createprimary", "tpm2_create", "openssl", "sbsign", "sbverify"):
+        if not shutil.which(tool):
+            raise Fail(f"{tool} is not installed")
+    os.makedirs(CONF, mode=0o700, exist_ok=True)
+    work = Work()
+    try:
+        # 1. can OpenSSL reach the TPM plug-in?
+        cnf = work.path("openssl.cnf")
+        with open(cnf, "w") as f:
+            f.write(OSSL_TEXT)
+        env = dict(os.environ, OPENSSL_CONF=cnf)
+        res = run(["openssl", "list", "-providers"], env=env, check=False)
+        if res.returncode != 0 or b"tpm2" not in res.stdout:
+            raise Fail("OpenSSL's TPM plug-in is missing. Install it with: apt install tpm2-openssl")
+
+        # 2. the signing passphrase: this key's own, typed twice
+        if passfile:
+            p = read_passfile(passfile)
+        else:
+            p = getpass.getpass(f"kicoruki-sign: new signing passphrase ({MINLEN} characters or more): ")
+        if len(p) < MINLEN:
+            raise Fail(f"shorter than {MINLEN} characters. Nothing was changed.")
+        if not passfile and getpass.getpass("kicoruki-sign: the same signing passphrase again: ") != p:
+            raise Fail("the two entries differ. Nothing was changed.")
+        work.pw = work.path("pass")
+        fd = os.open(work.pw, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(password(p))
+        del p
+
+        # 3. the key, made inside the TPM
+        say("creating the signing key inside the TPM ...")
+        prim, pub, priv = work.path("prim.ctx"), work.path("sign.pub"), work.path("sign.priv")
+        flush()
+        run(["tpm2_createprimary", "-Q", "-C", "o", "-G", "ecc256:aes128cfb", "-a", PARENT_ATTRS, "-c", prim])
+        run(["tpm2_create", "-Q", "-C", prim, "-G", "rsa2048", "-a", KEY_ATTRS, "-p", "file:" + work.pw,
+             "-u", pub, "-r", priv])
+        subprocess.run(["tpm2_flushcontext", prim], capture_output=True)
+        flush()
+        with open(pub, "rb") as f:
+            pub_b = f.read()
+        with open(priv, "rb") as f:
+            priv_b = f.read()
+        key = work.path("sign.key")
+        with open(key, "w") as f:
+            f.write(tss2_pem(pub_b, priv_b))
+
+        # 4. its certificate, signed by the key itself (as DKMS does for its key), valid 20 years
+        crt, derf = work.path("sign.crt"), work.path("sign.der")
+        run(["openssl", "req", "-new", "-x509", "-key", key, "-passin", "file:" + work.pw, "-sha256",
+             "-days", "7300", "-out", crt], env=env)
+        flush()
+        run(["openssl", "x509", "-in", crt, "-outform", "DER", "-out", derf])
+
+        # 5. prove that it works before anything is installed
+        global OSSL
+        saved, OSSL = OSSL, cnf
+        try:
+            if not trial_signature(work, key, crt):
+                raise Fail("the new key does not sign with its own password. Nothing was changed.")
+        finally:
+            OSSL = saved
+
+        # 6. install
+        for src, dst, mode in ((cnf, OSSL, 0o644), (crt, CRT, 0o644), (derf, DER, 0o644),
+                               (pub, os.path.join(CONF, "sign.pub"), 0o600),
+                               (priv, os.path.join(CONF, "sign.priv"), 0o600), (key, KEY, 0o600)):
+            shutil.copyfile(src, dst + ".new")
+            os.chmod(dst + ".new", mode)
+            os.replace(dst + ".new", dst)
+    finally:
+        work.close()
+    fp = hashlib.sha256(cert_der()).hexdigest()
+    say("done. The private key exists only inside the TPM.")
+    say(f"  certificate: {DER}")
+    say(f"  SHA-256 fingerprint: {fp}")
+    say("Nothing is signed with it yet. Put the certificate on the firmware's allowed list:")
+    say(f"  sudo kicoruki-sb-keys add-cert {DER}")
+    return 0
+
+
+def cmd_status():
+    if not is_set_up():
+        print(f"signing key in the TPM: not set up ({KEY} is missing)")
+        return 1
+    work = Work()
+    try:
+        print(f"signing key in the TPM: set up ({KEY})")
+        print(f"certificate fingerprint (SHA-256): {hashlib.sha256(cert_der()).hexdigest()}")
+        if trusted():
+            print("trusted in this boot: yes, on the firmware's allowed list")
+        else:
+            print("trusted in this boot: NO. Run: sudo kicoruki-sb-keys add-cert " + DER)
+        mods = module_files()
+        pend = pending_modules(work)
+        print(f"DKMS modules: {len(mods)} file(s), {len(pend)} without a valid signature by this key")
+        for p in pend:
+            print(f"  needs signing: {p}")
+    finally:
+        work.close()
+    return 0
+
+
+def cmd_selftest(passfile):
+    need_setup()
+    p = read_passfile(passfile) if passfile else getpass.getpass("kicoruki-sign: signing passphrase, for a signing test: ")
+    work = Work(password(p))
+    del p
+    try:
+        if not trial_signature(work):
+            raise Fail("wrong passphrase: the TPM refused to sign. Nothing was changed.")
+        print("TPM signature with the passphrase: ok")
+        sdboot = os.environ.get("KICORUKI_SIGN_SDBOOT", "/usr/lib/systemd/boot/efi/systemd-bootx64.efi")
+        out = work.path("selftest.efi")
+        with open(work.pw) as f:
+            pw = f.read()
+        flush()
+        run(["sbsign", "--key", KEY, "--cert", CRT, "--output", out, sdboot], env=tpm_env(),
+            input=(pw + "\n").encode(), detach=True)
+        flush()
+        run(["sbverify", "--cert", CRT, out])
+        print(f"boot program (copy of {os.path.basename(sdboot)}): signed and verified")
+        mods = module_files()
+        if mods:
+            sign_module(work, mods[0], install=False)
+            print(f"kernel module (copy of {os.path.basename(mods[0])}): signed and verified")
+        else:
+            print("kernel module: no DKMS module found, not tested")
+        print("Nothing was changed on disk.")
+    finally:
+        work.close()
+    return 0
+
+
+def cmd_remove():
+    if not any(os.path.exists(p) for p in (KEY, CRT, DER, OSSL)):
+        raise Fail(f"nothing to remove: no signing key in {CONF}")
+    where = os.path.exists(DER) and trusted()
+    say(f"this deletes the signing key blob and its certificate in {CONF}.")
+    say("  The key cannot be brought back afterwards; a new 'kicoruki-sign setup' makes a different one.")
+    if where:
+        say("  Its certificate stays on the firmware's allowed list: files already signed keep working.")
+    say("  Until a new key is set up and its certificate added, kicoruki-build cannot sign anything.")
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        raise Fail("no terminal to confirm on. Nothing was removed.")
+    try:
+        os.write(fd, b"kicoruki-sign: type REMOVE to delete the signing key: ")
+        raw = b""
+        while not raw.endswith(b"\n"):
+            c = os.read(fd, 1)
+            if not c:
+                break
+            raw += c
+    except OSError:
+        raise Fail("could not read the answer from the terminal. Nothing was removed.")
+    finally:
+        os.close(fd)
+    answer = raw.decode(errors="replace").strip()
+    if answer != "REMOVE":
+        raise Fail("not removed")
+    for name in ("sign.key", "sign.priv", "sign.pub", "sign.crt", "sign.der", "sign-openssl.cnf"):
+        try:
+            os.unlink(os.path.join(CONF, name))
+        except FileNotFoundError:
+            pass
+    try:
+        os.rmdir(CONF)
+    except OSError:
+        pass                                            # other files in it are not ours to delete
+    say("removed.")
+    return 0
+
+
+def cmd_check(passfile):
+    need_setup()
+    work = Work(password(read_passfile(passfile)))
+    try:
+        return 0 if trial_signature(work) else 2
+    finally:
+        work.close()
+
+
+def cmd_pe(passfile, src, dst):
+    need_setup()
+    work = Work(password(read_passfile(passfile)))
+    try:
+        tmp = work.path("out.efi")
+        with open(work.pw) as f:
+            pw = f.read()
+        flush()
+        # sbsign asks OpenSSL for the key's password; without a terminal of its own it reads
+        # it from standard input
+        run(["sbsign", "--key", KEY, "--cert", CRT, "--output", tmp, src], env=tpm_env(),
+            input=(pw + "\n").encode(), detach=True)
+        flush()
+        run(["sbverify", "--cert", CRT, tmp])
+        shutil.copyfile(tmp, dst + ".kicoruki-sign.new")
+        os.replace(dst + ".kicoruki-sign.new", dst)
+    finally:
+        work.close()
+    return 0
+
+
+def cmd_modules(passfile, list_only):
+    need_setup()
+    work = Work(None if list_only else password(read_passfile(passfile)))
+    try:
+        pend = pending_modules(work)
+        if list_only:
+            for p in pend:
+                print(p)
+            return 0
+        if pend and not trial_signature(work):
+            raise Fail("wrong passphrase: the TPM refused to sign")
+        failed = 0
+        for p in pend:
+            try:
+                sign_module(work, p)
+                say(f"signed {p}")
+            except (Fail, OSError, lzma.LZMAError) as e:
+                failed += 1
+                say(f"NOT signed: {p}: {e}")
+        return 1 if failed else 0
+    finally:
+        work.close()
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if len(argv) > 1 else 2
+    cmd, rest = argv[1], argv[2:]
+    passfile, list_only, args = None, False, []
+    i = 0
+    while i < len(rest):
+        if rest[i] == "--passphrase-file" and i + 1 < len(rest):
+            passfile = rest[i + 1]
+            i += 2
+        elif rest[i] == "--list":
+            list_only = True
+            i += 1
+        elif rest[i].startswith("--"):
+            print(f"unknown option {rest[i]}", file=sys.stderr)
+            return 2
+        else:
+            args.append(rest[i])
+            i += 1
+    if os.geteuid() != 0:
+        print("kicoruki-sign: ERROR: run as root", file=sys.stderr)
+        return 1
+    os.umask(0o077)
+    try:
+        if cmd == "setup" and not args:
+            return cmd_setup(passfile)
+        if cmd == "status" and not args:
+            return cmd_status()
+        if cmd == "trusted" and not args:
+            need_setup()
+            return 0 if trusted() else 1
+        if cmd == "remove" and not args:
+            return cmd_remove()
+        if cmd == "selftest" and not args:
+            return cmd_selftest(passfile)
+        if cmd == "check" and not args:
+            return cmd_check(passfile)
+        if cmd == "pe" and len(args) == 2:
+            return cmd_pe(passfile, args[0], args[1])
+        if cmd == "modules" and not args:
+            return cmd_modules(passfile, list_only)
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    except Fail as e:
+        print(f"kicoruki-sign: ERROR: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nkicoruki-sign: interrupted", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

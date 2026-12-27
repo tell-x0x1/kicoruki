@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kicoruki <kicoruki@localhost>
+Date: Fri, 25 Dec 2026 22:30:00 +0000
+Subject: [PATCH] mb/lenovo/sklkbl_thinkpad: Add firmware device switches
+
+Add switches for Ethernet, HD Audio, the internal microphone, the
+speakers, and the USB ports of the webcam, IR camera, fingerprint
+reader, smartcard reader, SD card reader, both USB-A ports and the
+non-Thunderbolt USB-C port. All default to on. They are listed on the
+EC's existing "Devices" setup page, after its Bluetooth, WLAN, WWAN
+and UWB entries, so the menu has a single page for devices.
+
+They are applied in mb_devtree_update(), before FSP-S: Ethernet and HD
+Audio are disabled as PCH functions, USB ports through the xHCI port
+enable UPDs, so the OS does not see the device. The microphone and
+speaker switches set the ALC257 pin defaults of nodes 0x12 and 0x14 to
+"not connected", which the OS follows but can override.
+
+These settings are stored in SMMSTORE.
+---
+ src/ec/lenovo/h8/cfr.c                        |   7 +
+ .../lenovo/sklkbl_thinkpad/variant.h          |  14 ++
+ .../variants/t480s/Makefile.mk                |   2 +
+ .../sklkbl_thinkpad/variants/t480s/devices.c  | 142 ++++++++++++++++++
+ 4 files changed, 165 insertions(+)
+ create mode 100644 src/mainboard/lenovo/sklkbl_thinkpad/variants/t480s/devices.c
+
+diff --git a/src/ec/lenovo/h8/cfr.c b/src/ec/lenovo/h8/cfr.c
+index 21cc117e9e..b3ff5747f8 100644
+--- a/src/ec/lenovo/h8/cfr.c
++++ b/src/ec/lenovo/h8/cfr.c
+@@ -4,6 +4,10 @@
+ #include "h8.h"
+ #include "chip.h"
+ 
++#if CONFIG(BOARD_LENOVO_T480S)
++#include <mainboard/lenovo/sklkbl_thinkpad/variant.h>
++#endif
++
+ static void update_version(struct sm_object *new)
+ {
+ 	char *ecfw = malloc(17);
+@@ -248,6 +252,9 @@ __cfr_form static const struct sm_obj_form cfr_devices = {
+ 		&wlan,
+ 		&wwan,
+ 		&uwb,
++#if CONFIG(BOARD_LENOVO_T480S)
++		T480S_DEVICE_SWITCHES,
++#endif
+ 		NULL
+ 	},
+ };
+diff --git a/src/mainboard/lenovo/sklkbl_thinkpad/variant.h b/src/mainboard/lenovo/sklkbl_thinkpad/variant.h
+index 4e811ddc71..596a3f380b 100644
+--- a/src/mainboard/lenovo/sklkbl_thinkpad/variant.h
++++ b/src/mainboard/lenovo/sklkbl_thinkpad/variant.h
+@@ -9,4 +9,18 @@ uint8_t variant_memory_sku(void);
+ 
+ void dgpu_detect(void);
+ 
++#if CONFIG(BOARD_LENOVO_T480S)
++/* Device switches (variants/t480s/devices.c), shown on the EC's "Devices" page */
++struct sm_object;
++extern const struct sm_object t480s_sw_ethernet, t480s_sw_audio, t480s_sw_internal_mic,
++	t480s_sw_speakers, t480s_sw_webcam, t480s_sw_ir_camera, t480s_sw_fingerprint,
++	t480s_sw_smartcard, t480s_sw_card_reader, t480s_sw_usb_a_always_on, t480s_sw_usb_a,
++	t480s_sw_usb_c_data;
++#define T480S_DEVICE_SWITCHES						\
++	&t480s_sw_ethernet, &t480s_sw_audio, &t480s_sw_internal_mic,	\
++	&t480s_sw_speakers, &t480s_sw_webcam, &t480s_sw_ir_camera,	\
++	&t480s_sw_fingerprint, &t480s_sw_smartcard, &t480s_sw_card_reader,	\
++	&t480s_sw_usb_a_always_on, &t480s_sw_usb_a, &t480s_sw_usb_c_data
++#endif
++
+ #endif
+diff --git a/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480s/Makefile.mk b/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480s/Makefile.mk
+index a6b399f161..c99be0e66a 100644
+--- a/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480s/Makefile.mk
++++ b/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480s/Makefile.mk
+@@ -8,3 +8,5 @@ spd_$(1).bin-file := spd/spd_$(1).bin
+ spd_$(1).bin-type := raw
+ endef
+ $(foreach n,$(SPD_BINS),$(eval $(call SPD_template,$(n))))
++
++ramstage-y += devices.c
+diff --git a/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480s/devices.c b/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480s/devices.c
+new file mode 100644
+index 0000000000..697ec2879a
+--- /dev/null
++++ b/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480s/devices.c
+@@ -0,0 +1,142 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <console/console.h>
++#include <device/azalia_device.h>
++#include <device/device.h>
++#include <devtree_update.h>
++#include <option.h>
++#include <soc/pci_devs.h>
++#include <soc/soc_chip.h>
++#include <static.h>
++#include <types.h>
++
++#include "../../variant.h"
++
++/*
++ * Device switches for the ThinkPad T480s, shown on the "Devices" page of the
++ * setup menu. Every switch defaults to on. They are applied before FSP-S runs:
++ * a disabled PCH function (Ethernet, HD Audio) is switched off by FSP and a
++ * disabled xHCI port is disabled in the controller, so the OS never sees the
++ * device. The internal microphone and speaker switches only mark the codec pin
++ * as not connected; the OS follows that by default but can override it.
++ */
++
++struct usb_switch {
++	const char *option;
++	const char *name;
++	int8_t usb2;	/* USB2 port index, -1 if none */
++	int8_t usb3;	/* USB3 port index, -1 if none */
++};
++
++/* Port numbers as in variants/t480s/overridetree.cb */
++static const struct usb_switch usb_switches[] = {
++	{ "usb_a_always_on",	"USB-A (always-on)",	 0,  0 },
++	{ "usb_a",		"USB-A",		 1,  1 },
++	{ "usb_c_data",		"USB-C data",		 3,  3 },
++	{ "smartcard",		"smartcard reader",	 2, -1 },
++	{ "ir_camera",		"IR camera",		 4, -1 },
++	{ "webcam",		"webcam",		 7, -1 },
++	{ "fingerprint",	"fingerprint reader",	 8, -1 },
++	{ "card_reader",	"SD card reader",	-1,  2 },
++};
++
++static void disable_pch_function(pci_devfn_t devfn, const char *name)
++{
++	struct device *dev = pcidev_path_on_root(devfn);
++
++	if (dev && dev->enabled) {
++		dev->enabled = 0;
++		printk(BIOS_INFO, "Devices: %s disabled\n", name);
++	}
++}
++
++void mb_devtree_update(void)
++{
++	config_t *cfg = config_of_soc();
++
++	if (!get_uint_option("ethernet", 1))
++		disable_pch_function(PCH_DEVFN_GBE, "Ethernet");
++
++	if (!get_uint_option("audio", 1))
++		disable_pch_function(PCH_DEVFN_HDA, "HD Audio");
++
++	for (size_t i = 0; i < ARRAY_SIZE(usb_switches); i++) {
++		const struct usb_switch *sw = &usb_switches[i];
++
++		if (get_uint_option(sw->option, 1))
++			continue;
++		if (sw->usb2 >= 0)
++			cfg->usb2_ports[sw->usb2].enable = 0;
++		if (sw->usb3 >= 0)
++			cfg->usb3_ports[sw->usb3].enable = 0;
++		printk(BIOS_INFO, "Devices: %s disabled\n", sw->name);
++	}
++}
++
++/* Realtek ALC257: pin 0x12 is the internal (digital) microphone, 0x14 the speakers */
++#define T480S_CODEC_ID		0x10ec0257
++
++static const u32 internal_mic_off[] = {
++	AZALIA_PIN_CFG(0, 0x12, AZALIA_PIN_CFG_NC(0)),
++};
++
++static const u32 speakers_off[] = {
++	AZALIA_PIN_CFG(0, 0x14, AZALIA_PIN_CFG_NC(0)),
++};
++
++void mainboard_azalia_program_runtime_verbs(u8 *base, u32 viddid)
++{
++	if (viddid != T480S_CODEC_ID)
++		return;
++
++	if (!get_uint_option("internal_mic", 1)) {
++		azalia_program_verb_table(base, internal_mic_off, ARRAY_SIZE(internal_mic_off));
++		printk(BIOS_INFO, "Devices: internal microphone marked not connected\n");
++	}
++
++	if (!get_uint_option("speakers", 1)) {
++		azalia_program_verb_table(base, speakers_off, ARRAY_SIZE(speakers_off));
++		printk(BIOS_INFO, "Devices: speakers marked not connected\n");
++	}
++}
++
++#if CONFIG(DRIVERS_OPTION_CFR)
++#include <drivers/option/cfr_frontend.h>
++
++/* Listed on the EC's "Devices" page, see T480S_DEVICE_SWITCHES in variant.h */
++#define DEVICE_SWITCH(_var, _opt, _ui, _help)	\
++const struct sm_object _var = SM_DECLARE_BOOL({	\
++	.opt_name	= _opt,				\
++	.ui_name	= _ui,				\
++	.ui_helptext	= _help,			\
++	.default_value	= true,				\
++})
++
++DEVICE_SWITCH(t480s_sw_ethernet, "ethernet", "Ethernet",
++	"Built-in Ethernet controller. When disabled, the OS does not see it.");
++DEVICE_SWITCH(t480s_sw_audio, "audio", "Audio (all)",
++	"Whole audio controller: speakers, all microphones, headphone jack and HDMI audio. "
++	"When disabled, the OS does not see it.");
++DEVICE_SWITCH(t480s_sw_internal_mic, "internal_mic", "Internal microphone",
++	"Built-in microphones. When disabled, the audio codec reports them as not "
++	"connected; the OS follows this but can override it. The headset jack still works.");
++DEVICE_SWITCH(t480s_sw_speakers, "speakers", "Speakers",
++	"Built-in speakers. When disabled, the audio codec reports them as not "
++	"connected; the OS follows this but can override it. Headphones still work.");
++DEVICE_SWITCH(t480s_sw_webcam, "webcam", "Webcam",
++	"Camera USB port. When disabled, the OS does not see the camera.");
++DEVICE_SWITCH(t480s_sw_ir_camera, "ir_camera", "IR camera",
++	"Infrared camera USB port (only on models with an IR camera).");
++DEVICE_SWITCH(t480s_sw_fingerprint, "fingerprint", "Fingerprint reader",
++	"Fingerprint reader USB port.");
++DEVICE_SWITCH(t480s_sw_smartcard, "smartcard", "Smartcard reader",
++	"Smartcard reader USB port (only on models with a smartcard reader).");
++DEVICE_SWITCH(t480s_sw_card_reader, "card_reader", "SD card reader",
++	"SD card reader USB port.");
++DEVICE_SWITCH(t480s_sw_usb_a_always_on, "usb_a_always_on", "USB-A (always-on)",
++	"The USB-A port that can charge devices while the laptop is off.");
++DEVICE_SWITCH(t480s_sw_usb_a, "usb_a", "USB-A",
++	"The other USB-A port.");
++DEVICE_SWITCH(t480s_sw_usb_c_data, "usb_c_data", "USB-C (data)",
++	"USB data on the USB-C port that is not Thunderbolt. Charging still works.");
++#endif

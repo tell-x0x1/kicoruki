@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kicoruki <kicoruki@localhost>
+Date: Fri, 25 Dec 2026 22:30:00 +0000
+Subject: [PATCH] mb/lenovo/sklkbl_thinkpad: Keep the T480s Thunderbolt root
+ port off
+
+Disable the Thunderbolt root port (RP5) on T480s. The GPIO configuration 
+already keeps the Alpine Ridge controller unpowered and in reset; with 
+the root port off, nothing behind it can appear on PCIe or use DMA.
+---
+ .../lenovo/sklkbl_thinkpad/variants/t480s/overridetree.cb    | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480s/overridetree.cb b/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480s/overridetree.cb
+index c6f9286664..49619f9894 100644
+--- a/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480s/overridetree.cb
++++ b/src/mainboard/lenovo/sklkbl_thinkpad/variants/t480s/overridetree.cb
+@@ -77,7 +77,10 @@ chip soc/intel/skylake
+ 		end
+ 
+ 		# TB3 (Alpine Ridge LP) - x2
+-		device ref pcie_rp5 on
++		# Kept off: the controller is held unpowered and in reset by the GPIO
++		# configuration, and its root port is disabled so nothing behind it can
++		# appear on PCIe or use DMA.
++		device ref pcie_rp5 off
+ 			register "PcieRpClkReqSupport[4]"		= "true"
+ 			register "PcieRpClkReqNumber[4]"		= "4"
+ 			register "PcieRpClkSrcNumber[4]"		= "4"

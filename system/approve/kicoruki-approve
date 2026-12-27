@@ -1,0 +1,1031 @@
+#!/usr/bin/env python3
+"""kicoruki-approve: decide which boots are approved.
+
+An approval is a slip: an HMAC tag by the approval key in the TPM over "these PCR values,
+while the TPM counter has not passed generation G". Making one needs the approval
+passphrase. The boot code and the disk secret are TPM objects that work only under a slip.
+
+Commands (as root):
+  setup                          create the approval key and the counter, choose the passphrase
+  remove                         delete them. Every slip, the code key and the disk secret
+                                 become useless
+  approve  --state FILE UKI...   make sure every UKI is approved. Asks for the passphrase
+                                 only if something changed.
+                                 exit 0: nothing to do
+                                 exit 3: new slips written, run 'finalize' after installing
+  finalize --state FILE          revoke everything older (increase the counter)
+  status   --state FILE [UKI...] show the counter and which UKIs are approved
+Option for approve and status:
+  --loader FILE                  the systemd-boot that will start the UKIs
+                                 (default: the one on the EFI partition)
+
+The state file is the list of slips. Keep it on the encrypted disk and copy it to
+the EFI partition; the initramfs reads the copy. kicoruki-build does both.
+"""
+import getpass
+import hashlib
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+
+CONF = os.environ.get("KICORUKI_APPROVE_DIR", "/etc/kicoruki/approve")
+NV_DEFAULT = os.environ.get("KICORUKI_APPROVE_NV", "0x01a5c001")      # the counter, for a new setup
+MIN_PASSPHRASE = 16
+PENDING = os.environ.get("KICORUKI_APPROVE_PENDING", "/run/kicoruki/approve.pending")
+CACHE = os.environ.get("KICORUKI_APPROVE_CACHE", "/var/lib/kicoruki/approve.cache")
+FLUSH = bool(os.environ.get("KICORUKI_APPROVE_FLUSH"))          # only for a TPM without resource manager
+os.environ.setdefault("TPM2TOOLS_TCTI", "device:/dev/tpmrm0")
+
+LOADER = os.environ.get("KICORUKI_APPROVE_LOADER", "/boot/efi/EFI/kicoruki/systemd-bootx64.efi")   # systemd-boot
+
+FW_PCRS = [0, 2, 5, 7, 12, 13, 14]       # taken as they are at approval time
+FILE_PCRS = [4, 9, 11]                   # predicted from systemd-boot and the UKI file
+ALL_PCRS = sorted(FW_PCRS + FILE_PCRS)
+PHASES = ["enter-initrd"]                # the code is shown in the initramfs only
+FW_NAMES = {0: "coreboot", 2: "coreboot", 5: "boot configuration: partition table, loader.conf",
+            7: "Secure Boot state and keys", 12: "kernel command line overrides, credentials",
+            13: "system extensions", 14: "MOK keys"}
+# PCR 4 with the firmware from firmware/ (edk2/02): two fixed events, then systemd-boot
+# and the UKI. Only for a boot that goes straight to systemd-boot.
+PCR4_FIXED = [b"Calling EFI Application from Boot Option", b"\0\0\0\0"]
+PCR_ARG = "sha256:" + ",".join(str(p) for p in ALL_PCRS)
+# storage parent, exempt from the TPM's lockout; must be the same in every kicoruki tool
+PARENT_ATTRS = "restricted|decrypt|fixedtpm|fixedparent|sensitivedataorigin|userwithauth|noda"
+
+# systemd 257, src/fundamental/uki.c. .pcrsig is never measured.
+SECTIONS = [".linux", ".osrel", ".cmdline", ".initrd", ".ucode", ".splash", ".dtb",
+            ".uname", ".sbat", ".pcrpkey", ".profile", ".dtbauto", ".hwids"]
+
+TPM_CC_POLICY_PCR = 0x0000017F
+TPM_CC_POLICY_NV = 0x00000149
+TPM_EO_UNSIGNED_LE = 0x0009
+TPM_ALG_SHA256 = 0x000B
+SECUREBOOT_VAR = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+
+
+class Fail(Exception):
+    pass
+
+
+def say(msg):
+    print("kicoruki-approve: " + msg, flush=True)
+
+
+def sha256(b):
+    return hashlib.sha256(b).digest()
+
+
+# ----------------------------------------------------------------- prediction from files
+def align4(n):
+    return (n + 3) & ~3
+
+
+class PE:
+    """The header fields needed for the PE hash and for UKI sections."""
+
+    def __init__(self, data, what):
+        self.data = data
+        if bytes(data[:2]) != b"MZ":
+            raise Fail(f"{what}: not a PE file")
+        (pe,) = struct.unpack_from("<I", data, 0x3C)
+        if bytes(data[pe:pe + 4]) != b"PE\0\0":
+            raise Fail(f"{what}: not a PE file")
+        (nsect,) = struct.unpack_from("<H", data, pe + 6)
+        (opt_size,) = struct.unpack_from("<H", data, pe + 20)
+        opt = pe + 24
+        (magic,) = struct.unpack_from("<H", data, opt)
+        if magic == 0x20B:
+            ndir_off, dir_off = opt + 108, opt + 112
+        elif magic == 0x10B:
+            ndir_off, dir_off = opt + 92, opt + 96
+        else:
+            raise Fail(f"{what}: unknown PE header")
+        self.checksum_off = opt + 64
+        (self.headers_size,) = struct.unpack_from("<I", data, opt + 60)
+        (ndirs,) = struct.unpack_from("<I", data, ndir_off)
+        self.secdir_off = dir_off + 4 * 8 if ndirs > 4 else None
+        self.cert_size = struct.unpack_from("<I", data, self.secdir_off + 4)[0] if self.secdir_off else 0
+        self.sections = {}
+        self.raw = []
+        tbl = opt + opt_size
+        for i in range(nsect):
+            sh = bytes(data[tbl + 40 * i: tbl + 40 * i + 40])
+            if len(sh) != 40:
+                raise Fail(f"{what}: section table is truncated")
+            name = sh[:8].rstrip(b"\0").decode("ascii", "replace")
+            vsize, _va, rsize, roff = struct.unpack_from("<IIII", sh, 8)
+            self.sections[name] = (roff, rsize, vsize)
+            self.raw.append((roff, rsize))
+        self.what = what
+
+    def section(self, name):
+        """Section content as the stub sees it: VirtualSize bytes, zero-filled past the raw data."""
+        roff, rsize, vsize = self.sections[name]
+        got = bytes(self.data[roff: roff + min(rsize, vsize)])
+        if len(got) != min(rsize, vsize):
+            raise Fail(f"{self.what}: section {name} is truncated")
+        return got + b"\0" * (vsize - len(got))
+
+    def authenticode(self):
+        """SHA-256 PE hash, as shim and UEFI firmware measure a program into PCR 4."""
+        d, h = self.data, hashlib.sha256()
+        h.update(d[: self.checksum_off])
+        if self.secdir_off is None:
+            h.update(d[self.checksum_off + 4: self.headers_size])
+        else:
+            h.update(d[self.checksum_off + 4: self.secdir_off])
+            h.update(d[self.secdir_off + 8: self.headers_size])
+        done = self.headers_size
+        for roff, rsize in sorted(self.raw):
+            if rsize == 0:
+                continue
+            h.update(d[roff: roff + rsize])
+            done += rsize
+        if len(d) > done:
+            h.update(d[done: len(d) - self.cert_size])
+        return h.digest()
+
+
+def load_pe(path):
+    try:
+        with open(path, "rb") as f:
+            return PE(memoryview(f.read()), path)
+    except OSError as e:
+        raise Fail(f"cannot read {path}: {e.strerror}")
+    except struct.error:
+        raise Fail(f"{path}: not a PE file")
+
+
+def predict_pcr11(pe):
+    """PCR 11 once systemd-stub has measured this UKI and the initramfs has started."""
+    pcr = b"\0" * 32
+    for name in SECTIONS:
+        if name not in pe.sections:
+            continue
+        pcr = sha256(pcr + sha256(name.encode() + b"\0"))
+        pcr = sha256(pcr + sha256(pe.section(name)))
+    for word in PHASES:
+        pcr = sha256(pcr + sha256(word.encode()))
+    return pcr
+
+
+def cpio_literal(data, filename, prefix=".extra", dir_mode=0o555, mode=0o444):
+    """systemd-stub 257, pack_cpio_literal(): one file below .extra/, then the trailer."""
+    buf = bytearray()
+
+    def word(v):
+        return b"%08x" % v
+
+    def pad():
+        while len(buf) % 4:
+            buf.append(0)
+
+    def header(inode, md, size, namesize):
+        buf.extend(b"070701" + word(inode) + word(md) + word(0) + word(0) + word(1) + word(0)
+                   + word(size) + word(0) * 4 + word(namesize) + word(0))
+
+    header(1, dir_mode | 0o040000, 0, len(prefix) + 1)
+    buf.extend(prefix.encode() + b"\0")
+    pad()
+    name = prefix + "/" + filename
+    header(2, mode | 0o100000, len(data), len(name) + 1)
+    buf.extend(name.encode() + b"\0")
+    pad()
+    buf.extend(data)
+    pad()
+    buf.extend(b"070701" + b"00000000" * 4 + b"00000001" + b"00000000" * 6 + b"0000000B" + b"00000000"
+               + b"TRAILER!!!\0\0\0\0")
+    return bytes(buf)
+
+
+GENERATED = [(".pcrsig", "tpm2-pcr-signature.json"), (".pcrpkey", "tpm2-pcr-public-key.pem"),
+             (".osrel", "os-release"), (".profile", "profile")]
+
+
+def predict_pcr9(pe):
+    """PCR 9: the Linux EFI stub measures its command line, then the initrd it is handed.
+    systemd-stub 257 hands over .ucode, .initrd and small generated archives, each padded to 4 bytes."""
+    pcr = b"\0" * 32
+    if ".cmdline" in pe.sections:
+        text = pe.section(".cmdline").split(b"\0", 1)[0].decode("utf-8", "replace")
+        text = "".join(" " if (ord(ch) <= 0x20 or ord(ch) == 0x7F) else ch for ch in text).strip(" ")
+        pcr = sha256(pcr + sha256((text + "\0").encode("utf-16-le")))
+    parts = [pe.section(n) for n in (".ucode", ".initrd") if n in pe.sections]
+    parts += [cpio_literal(pe.section(n), fn) for n, fn in GENERATED if n in pe.sections]
+    h = hashlib.sha256()
+    if len(parts) == 1:
+        h.update(parts[0])
+    else:
+        for part in parts:
+            h.update(part)
+            h.update(b"\0" * (align4(len(part)) - len(part)))
+    return sha256(pcr + h.digest())
+
+
+def predict_pcr4(loader_hash, uki_hash):
+    pcr = b"\0" * 32
+    for d in [sha256(x) for x in PCR4_FIXED] + [loader_hash, uki_hash]:
+        pcr = sha256(pcr + d)
+    return pcr
+
+
+def predict_file(path):
+    """{"pe": PE hash, 9: PCR 9, 11: PCR 11} of a UKI file."""
+    pe = load_pe(path)
+    if ".linux" not in pe.sections or ".initrd" not in pe.sections:
+        raise Fail(f"{path}: not a UKI (no .linux or .initrd section)")
+    return {"pe": pe.authenticode(), 9: predict_pcr9(pe), 11: predict_pcr11(pe)}
+
+
+def predict_cached(path):
+    st = os.stat(path)
+    key = f"{os.path.realpath(path)}|{st.st_size}|{st.st_mtime_ns}|{st.st_ino}"
+    cache = {}
+    try:
+        with open(CACHE) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        pass
+    v = cache.get(key)
+    if isinstance(v, dict) and all(isinstance(v.get(k), str) and len(v[k]) == 64 for k in ("pe", "9", "11")):
+        return {"pe": bytes.fromhex(v["pe"]), 9: bytes.fromhex(v["9"]), 11: bytes.fromhex(v["11"])}
+    value = predict_file(path)
+    cache = {k: x for k, x in cache.items() if isinstance(x, dict) and os.path.exists(k.split("|")[0])}
+    cache[key] = {"pe": value["pe"].hex(), "9": value[9].hex(), "11": value[11].hex()}
+    try:
+        tmp = CACHE + ".new"
+        with open(tmp, "w") as f:
+            json.dump(cache, f)
+        os.replace(tmp, CACHE)
+    except OSError:
+        pass
+    return value
+
+
+# ----------------------------------------------------------------- policy digest in software
+def pcr_selection():
+    sel = bytearray(3)
+    for p in ALL_PCRS:
+        sel[p // 8] |= 1 << (p % 8)
+    return struct.pack(">IHB", 1, TPM_ALG_SHA256, 3) + bytes(sel)
+
+
+def policy_digest(fw, filepcrs, gen, nv_name):
+    """Digest of: PolicyPCR(ALL_PCRS = these values) then PolicyNV(counter <= gen)."""
+    values = b"".join(filepcrs[p] if p in FILE_PCRS else fw[p] for p in ALL_PCRS)
+    d = b"\0" * 32
+    d = sha256(d + struct.pack(">I", TPM_CC_POLICY_PCR) + pcr_selection() + sha256(values))
+    args = sha256(struct.pack(">Q", gen) + struct.pack(">HH", 0, TPM_EO_UNSIGNED_LE))
+    d = sha256(d + struct.pack(">I", TPM_CC_POLICY_NV) + args + nv_name)
+    return d
+
+
+# ----------------------------------------------------------------- TPM
+def tpm(*cmd, check=True):
+    if FLUSH:
+        subprocess.run(["tpm2_flushcontext", "-t"], capture_output=True)
+    res = subprocess.run(list(cmd), capture_output=True, text=True)
+    if check and res.returncode != 0:
+        last = (res.stderr.strip().splitlines() or ["no message"])[-1]
+        raise Fail(f"{cmd[0]} failed: {last}")
+    return res
+
+
+class Tpm:
+    """A work directory on tmpfs with the loaded keys."""
+
+    def __init__(self):
+        self.loaded = False
+        try:
+            with open(os.path.join(CONF, "nv-index")) as f:
+                self.nv = f.read().strip()
+        except OSError:
+            raise Fail(f"not set up: cannot read {CONF}/nv-index (run 'kicoruki-approve setup')")
+        try:
+            with open(os.path.join(CONF, "format")) as f:
+                fmt = f.read().strip()
+        except OSError:
+            fmt = "1"
+        if fmt not in ("2", "3"):
+            raise Fail(f"{CONF} was made by the first version of this tool. "
+                       "Run 'kicoruki-approve remove', then 'kicoruki-approve setup' again.")
+        self.fmt = fmt
+        self.dir = tempfile.mkdtemp(prefix="kicoruki-approve.", dir="/run")
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def close(self):
+        for n in os.listdir(self.dir):
+            p = self.path(n)
+            if n.endswith(".sess"):
+                subprocess.run(["tpm2_flushcontext", p], capture_output=True)
+            if n == "pass":
+                with open(p, "r+b") as f:
+                    f.write(b"\0" * 32)
+            os.unlink(p)
+        os.rmdir(self.dir)
+
+    def flush(self, name):
+        p = self.path(name)
+        if os.path.exists(p):
+            subprocess.run(["tpm2_flushcontext", p], capture_output=True)
+            os.unlink(p)
+
+    def load_key(self):
+        if self.loaded:
+            return
+        tpm("tpm2_createprimary", "-Q", "-C", "o", "-G", "ecc256:aes128cfb", "-a", PARENT_ATTRS,
+            "-c", self.path("prim.ctx"))
+        tpm("tpm2_load", "-Q", "-C", self.path("prim.ctx"), "-u", os.path.join(CONF, "key.pub"),
+            "-r", os.path.join(CONF, "key.priv"), "-c", self.path("k.ctx"))
+        self.loaded = True
+
+    def counter(self):
+        out = self.path("ctr")
+        tpm("tpm2_nvread", "-C", self.nv, "-o", out, self.nv)
+        with open(out, "rb") as f:
+            return int.from_bytes(f.read(), "big")
+
+    def nv_name(self):
+        cached = os.path.join(CONF, "nv-name")
+        try:
+            with open(cached) as f:
+                name = bytes.fromhex(f.read().strip())
+            if len(name) == 34:
+                return name
+        except (OSError, ValueError):
+            pass
+        res = tpm("tpm2_nvreadpublic", self.nv)
+        name = None
+        for line in res.stdout.splitlines():
+            line = line.strip()
+            if line.startswith("name:"):
+                name = bytes.fromhex(line.split(":", 1)[1].strip())
+        if not name or len(name) != 34:
+            raise Fail("cannot read the name of the counter")
+        try:
+            with open(cached + ".new", "w") as f:
+                f.write(name.hex() + "\n")
+            os.replace(cached + ".new", cached)
+        except OSError:
+            pass
+        return name
+
+    def fw_pcrs(self):
+        fw = {}
+        try:
+            for p in FW_PCRS:
+                with open(f"/sys/class/tpm/tpm0/pcr-sha256/{p}") as f:
+                    fw[p] = bytes.fromhex(f.read().strip())
+        except (OSError, ValueError):
+            out = self.path("fw")
+            arg = "sha256:" + ",".join(str(p) for p in FW_PCRS)
+            tpm("tpm2_pcrread", "-Q", "-o", out, arg)
+            with open(out, "rb") as f:
+                raw = f.read()
+            if len(raw) != 32 * len(FW_PCRS):
+                raise Fail("cannot read the firmware PCRs")
+            fw = {p: raw[i * 32:(i + 1) * 32] for i, p in enumerate(FW_PCRS)}
+        return fw
+
+    def trial_policy(self, fw, filepcrs, gen):
+        """The same digest, computed by the TPM. Used once per run to check policy_digest()."""
+        # the digest of the values is handed over directly: tpm2_policypcr reads at most
+        # 8 PCR values from a file
+        values = sha256(b"".join(filepcrs[p] if p in FILE_PCRS else fw[p] for p in ALL_PCRS))
+        with open(self.path("gen"), "wb") as f:
+            f.write(struct.pack(">Q", gen))
+        s = self.path("trial.sess")
+        try:
+            tpm("tpm2_startauthsession", "-S", s)
+            tpm("tpm2_policypcr", "-Q", "-S", s, "-l", PCR_ARG, values.hex())
+            tpm("tpm2_policynv", "-Q", "-S", s, "-C", self.nv, "-i", self.path("gen"),
+                "-L", self.path("trial.policy"), self.nv, "ule")
+        finally:
+            self.flush("trial.sess")
+        with open(self.path("trial.policy"), "rb") as f:
+            return f.read()
+
+    def set_pass(self, digest):
+        """digest: SHA-256 of the passphrase. What the key's password is depends on the setup:
+        format 2: the 32 raw bytes. The tpm2 tools read a password file as text and stop at the
+                  first zero byte, so the password is shorter if the hash contains one.
+        format 3: the first 32 hex digits of the hash, as text (128 bits, never a zero byte)."""
+        data = digest if self.fmt == "2" else digest.hex()[:32].encode()
+        fd = os.open(self.path("pass"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+
+    def warn_short(self, digest):
+        """Format 2 only: tell the owner if this passphrase gave the key a short password."""
+        z = digest.find(b"\0")
+        if self.fmt != "2" or z < 0 or z >= 16:
+            return
+        say(f"WARNING: with this passphrase the approval key's real password is only {z} byte(s) long.")
+        say("  The hash of the passphrase has a zero byte there, and the tpm2 tools cut a password")
+        say("  at a zero byte. Someone holding the laptop could find such a short password by trying.")
+        say("  Fix: 'kicoruki-approve remove', then 'kicoruki-approve setup', and set up the boot code and")
+        say("  the disk secret again; new setups are not affected.")
+
+    def sign(self, policy):
+        """HMAC tag over a policy digest. None if the passphrase is wrong."""
+        self.load_key()
+        with open(self.path("pol"), "wb") as f:
+            f.write(policy)
+        res = tpm("tpm2_sign", "-Q", "-c", self.path("k.ctx"), "-g", "sha256", "-p", "file:" + self.path("pass"),
+                  "-o", self.path("sig"), self.path("pol"), check=False)
+        if res.returncode != 0:
+            return None
+        with open(self.path("sig"), "rb") as f:
+            return f.read()
+
+    def verify(self, policy, sig):
+        self.load_key()
+        with open(self.path("pol"), "wb") as f:
+            f.write(policy)
+        with open(self.path("sig"), "wb") as f:
+            f.write(sig)
+        res = tpm("tpm2_verifysignature", "-Q", "-c", self.path("k.ctx"), "-g", "sha256", "-m", self.path("pol"),
+                  "-s", self.path("sig"), "-t", self.path("tick"), check=False)
+        return res.returncode == 0
+
+    def increment(self):
+        self.load_key()
+        s = self.path("inc.sess")
+        try:
+            tpm("tpm2_startauthsession", "--policy-session", "-S", s)
+            res = tpm("tpm2_policysecret", "-S", s, "-c", self.path("k.ctx"), "file:" + self.path("pass"), check=False)
+            if res.returncode != 0:
+                return False
+            tpm("tpm2_nvincrement", "-C", self.nv, "-P", "session:" + s, self.nv)
+        finally:
+            self.flush("inc.sess")
+        return True
+
+
+# ----------------------------------------------------------------- approvals file
+class Approvals:
+    """Lines: <generation> <policy hex> <tag hex> <name>.
+    Comment lines record what was approved, to name the cause when something changes:
+      # fw <pcr> <hex>                                   firmware PCRs at the last approval
+      # loader <generation> <PE hash>                    systemd-boot
+      # uki <generation> <name> <pcr4> <pcr9> <pcr11> <PE hash>
+    Only the tagged lines count for the TPM; the comments are hints."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lines = []      # (gen, policy bytes, sig bytes, name)
+        self.fw = {}
+        self.loader = {}     # gen -> PE hash
+        self.info = {}       # (gen, name) -> {4:, 9:, 11:, "pe":}
+        try:
+            with open(path) as f:
+                for raw in f:
+                    parts = raw.split()
+                    try:
+                        if len(parts) == 4 and parts[:2] == ["#", "fw"]:
+                            self.fw[int(parts[2])] = bytes.fromhex(parts[3])
+                        elif len(parts) == 4 and parts[:2] == ["#", "loader"]:
+                            self.loader[int(parts[2])] = bytes.fromhex(parts[3])
+                        elif len(parts) == 8 and parts[:2] == ["#", "uki"]:
+                            self.info[(int(parts[2]), parts[3])] = {
+                                4: bytes.fromhex(parts[4]), 9: bytes.fromhex(parts[5]),
+                                11: bytes.fromhex(parts[6]), "pe": bytes.fromhex(parts[7])}
+                        elif len(parts) == 4 and parts[0].isdigit():
+                            self.lines.append((int(parts[0]), bytes.fromhex(parts[1]), bytes.fromhex(parts[2]), parts[3]))
+                    except ValueError:
+                        pass
+        except FileNotFoundError:
+            pass
+
+    def has(self, gen, policy):
+        return any(g == gen and p == policy for g, p, _s, _n in self.lines)
+
+    def keep(self, gens):
+        self.lines = [l for l in self.lines if l[0] in gens]
+        self.loader = {g: v for g, v in self.loader.items() if g in gens}
+        self.info = {k: v for k, v in self.info.items() if k[0] in gens}
+
+    def write(self):
+        text = "# kicoruki slips v2: generation, policy, tag, name\n"
+        for p in sorted(self.fw):
+            text += f"# fw {p} {self.fw[p].hex()}\n"
+        for g in sorted(self.loader):
+            text += f"# loader {g} {self.loader[g].hex()}\n"
+        for (g, name), v in sorted(self.info.items()):
+            text += f"# uki {g} {name} {v[4].hex()} {v[9].hex()} {v[11].hex()} {v['pe'].hex()}\n"
+        for g, pol, sig, name in sorted(self.lines, key=lambda l: (l[0], l[3])):
+            text += f"{g} {pol.hex()} {sig.hex()} {name}\n"
+        tmp = self.path + ".new"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+
+
+# ----------------------------------------------------------------- passphrase
+def hash_passphrase(p):
+    return sha256(p.encode())
+
+
+def ask_passphrase(passfile, purpose):
+    """purpose finishes the sentence "Passphrase to ...", so the prompt says what it unlocks."""
+    if passfile:
+        with open(passfile) as f:
+            return f.read().rstrip("\n")
+    try:
+        return getpass.getpass(f"kicoruki-approve: approval passphrase, to {purpose}: ")
+    except (EOFError, OSError, KeyboardInterrupt):
+        print()
+        raise Fail("no passphrase entered")
+
+
+def have_terminal():
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+        os.close(fd)
+        return True
+    except OSError:
+        return False
+
+
+def confirm(question):
+    """Ask a yes/no question on the terminal. Only 'y' or 'yes' counts as yes."""
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        raise Fail("no terminal to ask the question on. Run kicoruki-build from a terminal.")
+    try:
+        os.write(fd, (question + " [y/N] ").encode())
+        answer = b""
+        while not answer.endswith(b"\n"):
+            c = os.read(fd, 1)
+            if not c:
+                break
+            answer += c
+    except OSError:
+        raise Fail("could not read the answer from the terminal")
+    finally:
+        os.close(fd)
+    return answer.decode(errors="replace").strip().lower() in ("y", "yes")
+
+
+def secure_boot_on():
+    try:
+        with open(SECUREBOOT_VAR, "rb") as f:
+            return f.read()[-1:] == b"\x01"
+    except OSError:
+        return None
+
+
+def save_pending(digest):
+    os.makedirs(PENDING, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(PENDING, "pass"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(digest)
+
+
+def take_pending():
+    p = os.path.join(PENDING, "pass")
+    try:
+        with open(p, "r+b") as f:
+            digest = f.read()
+            f.seek(0)
+            f.write(b"\0" * len(digest))
+        os.unlink(p)
+        os.rmdir(PENDING)
+    except OSError:
+        return None
+    return digest if len(digest) == 32 else None
+
+
+# ----------------------------------------------------------------- commands
+def wanted_policies(ukis, fw, nv_name, gens, loader_hash):
+    """{name: {gen: policy, "pcrs": {4:, 9:, 11:}, "pe": PE hash}} for the given UKI files."""
+    out = {}
+    for path in ukis:
+        name = os.path.basename(path)
+        if name in out:
+            raise Fail(f"two UKIs are named {name}")
+        if len(name.split()) != 1:
+            raise Fail(f"UKI name with white space: {name!r}")
+        v = predict_cached(path)
+        pcrs = {4: predict_pcr4(loader_hash, v["pe"]), 9: v[9], 11: v[11]}
+        out[name] = {g: policy_digest(fw, pcrs, g, nv_name) for g in gens}
+        out[name]["pcrs"] = pcrs
+        out[name]["pe"] = v["pe"]
+    return out
+
+
+def fw_label(pcrs):
+    return ", ".join(f"PCR {p} ({FW_NAMES[p]})" for p in pcrs)
+
+
+def cmd_approve(state, ukis, passfile, yes, loader):
+    if not ukis:
+        raise Fail("no UKI given")
+    t = Tpm()
+    try:
+        c = t.counter()
+        nv_name = t.nv_name()
+        fw = t.fw_pcrs()
+        ap = Approvals(state)
+        loader_hash = load_pe(loader).authenticode()
+        want = wanted_policies(ukis, fw, nv_name, (c, c + 1), loader_hash)
+
+        cur_lines = [l for l in ap.lines if l[0] == c]
+        new_lines = [l for l in ap.lines if l[0] == c + 1]
+        want_cur = {w[c] for w in want.values()}
+        steady = (not new_lines
+                  and all(ap.has(c, w[c]) for w in want.values())
+                  and all(pol in want_cur for _g, pol, _s, _n in cur_lines))
+        if steady:
+            return 0
+
+        missing = [n for n, w in want.items() if not ap.has(c, w[c])]
+        extra = [n for _g, pol, _s, n in cur_lines if pol not in want_cur and n not in want]
+        todo = [n for n, w in want.items() if not ap.has(c + 1, w[c + 1])]
+        want_new = {w[c + 1] for w in want.values()}
+        stale = [n for _g, pol, _s, n in new_lines if pol not in want_new]    # left by an interrupted run
+
+        # Why? Compare with what the approvals file recorded at the last approval.
+        changed = [p for p in FW_PCRS if p in ap.fw and ap.fw[p] != fw[p]]
+        old_loader = ap.loader.get(c)
+        recorded = any(g == c for g, _n in ap.info)
+
+        def cause(n):
+            old = ap.info.get((c, n))
+            if not cur_lines:
+                return "nothing is approved yet"
+            if not recorded:
+                return "approvals now also cover systemd-boot (PCR 4) and what the kernel measured (PCR 9)"
+            if old is None:
+                return "new"
+            if old[11] != want[n]["pcrs"][11]:
+                return "kernel, initramfs or command line changed"
+            if old["pe"] != want[n]["pe"]:
+                return "the loader code inside the UKI changed"
+            if old_loader is not None and old_loader != loader_hash:
+                return "systemd-boot changed"
+            if changed:
+                return "firmware state changed: " + fw_label(changed)
+            return "its approval is missing"
+
+        causes = {n: cause(n) for n in missing}
+        say("the approved set of UKIs has to change:")
+        if len(missing) > 1 and len(set(causes.values())) == 1:
+            say(f"  reason: {causes[missing[0]]}")
+            for n in missing:
+                say(f"  new or changed:  {n}")
+        else:
+            for n in missing:
+                say(f"  new or changed:  {n}   ({causes[n]})")
+        for n in extra:
+            say(f"  no longer used:  {n}")
+        for n in stale:
+            say(f"  dropped:         {n}   (approved in an interrupted run)")
+        if not missing and not extra:
+            say("  an earlier run was interrupted before the old approvals were revoked")
+
+        # What does approving mean for the firmware state?
+        questions = []
+        if not ap.fw:
+            say("first approval: the firmware state of this boot (PCRs "
+                + ",".join(str(p) for p in FW_PCRS) + ") becomes the trusted one.")
+        elif changed:
+            questions.append(fw_label(changed)
+                             + " changed since the last approval, so this boot showed no code.\n"
+                             "  Expected after a coreboot update, a Secure Boot or MOK change.\n"
+                             "  Approve the firmware state of THIS boot as the trusted one?")
+        sb = secure_boot_on()
+        if sb is False:
+            questions.append("Secure Boot is OFF in this boot. Codes would then appear only with Secure Boot off.\n"
+                             "  Approve anyway?")
+        for q in questions:
+            say("WARNING: " + q.split("\n")[0])
+            for extra_line in q.split("\n")[1:-1]:
+                say(extra_line)
+            if not (yes or confirm("kicoruki-approve:   " + q.split("\n")[-1].strip())):
+                raise Fail("not approved: the question was not answered with y")
+
+        if not passfile and not have_terminal():
+            raise Fail("no terminal to ask for the passphrase. Run kicoruki-build from a terminal.")
+
+        # Check the software policy computation against the TPM once
+        probe = next(iter(want.values()))
+        if t.trial_policy(fw, probe["pcrs"], c + 1) != probe[c + 1]:
+            raise Fail("internal error: the TPM computes a different policy digest. Nothing was changed.")
+
+        def count(n, one, many):
+            return f"{n} {one if n == 1 else many}"
+        what = []
+        if missing:
+            what.append("approve " + count(len(missing), "new or changed UKI", "new or changed UKIs"))
+        if extra:
+            what.append("revoke " + count(len(extra), "UKI that is no longer used",
+                                          "UKIs that are no longer used"))
+        purpose = " and ".join(what) or "finish revoking the older approvals"
+
+        digest = None
+        for attempt in range(3):
+            digest = hash_passphrase(ask_passphrase(passfile, purpose))
+            t.set_pass(digest)
+            if todo:
+                first = t.sign(want[todo[0]][c + 1])
+            else:
+                first = t.sign(sha256(b"kicoruki-approve passphrase check"))
+            if first is not None:
+                break
+            say("wrong passphrase")
+            digest = None
+            if passfile:
+                break
+        if digest is None:
+            raise Fail("no valid passphrase")
+        t.warn_short(digest)
+
+        for i, n in enumerate(todo):
+            sig = first if i == 0 else t.sign(want[n][c + 1])
+            if sig is None or not t.verify(want[n][c + 1], sig):
+                raise Fail(f"could not approve {n}")
+            ap.lines.append((c + 1, want[n][c + 1], sig, n))
+        # keep the current generation (what is on the EFI partition now) until 'finalize';
+        # of the new generation only what was asked for now
+        ap.keep((c, c + 1))
+        ap.lines = [l for l in ap.lines if l[0] == c or l[1] in want_new]
+        ap.info = {k: v for k, v in ap.info.items() if k[0] == c}
+        ap.loader[c + 1] = loader_hash
+        for n, w in want.items():
+            ap.info[(c + 1, n)] = dict(w["pcrs"], pe=w["pe"])
+        ap.fw = fw
+        ap.write()
+        save_pending(digest)
+        say(f"approved {len(want)} UKI(s) for generation {c + 1}")
+        return 3
+    finally:
+        t.close()
+
+
+def cmd_finalize(state, passfile):
+    t = Tpm()
+    try:
+        c = t.counter()
+        ap = Approvals(state)
+        if not any(l[0] == c + 1 for l in ap.lines):
+            return 0
+        digest = take_pending()
+        for attempt in range(3):
+            if digest is None:
+                if not passfile and not have_terminal():
+                    raise Fail("no terminal to ask for the passphrase")
+                digest = hash_passphrase(ask_passphrase(passfile, "revoke the older approvals"))
+            t.set_pass(digest)
+            if t.increment():
+                break
+            say("wrong passphrase")
+            digest = None
+            if passfile:
+                raise Fail("no valid passphrase")
+        else:
+            raise Fail("no valid passphrase")
+        now = t.counter()
+        if now != c + 1:
+            raise Fail(f"counter is {now}, expected {c + 1}")
+        ap.keep({l[0] for l in ap.lines if l[0] >= now} | {now})
+        ap.write()
+        say(f"older approvals are revoked (counter {now})")
+        return 0
+    finally:
+        t.close()
+
+
+def cmd_status(state, ukis, loader):
+    t = Tpm()
+    try:
+        c = t.counter()
+        nv_name = t.nv_name()
+        fw = t.fw_pcrs()
+        ap = Approvals(state)
+        loader_hash = load_pe(loader).authenticode()
+        say(f"counter: {c}")
+        changed = [p for p in FW_PCRS if p in ap.fw and ap.fw[p] != fw[p]]
+        if not ap.fw:
+            say("firmware PCRs: nothing approved yet")
+        elif changed:
+            say("firmware PCRs: " + fw_label(changed) + " DIFFER from the last approval")
+        else:
+            say("firmware PCRs: as at the last approval")
+        known = ap.loader.get(c + 1, ap.loader.get(c))
+        if known is None:
+            say("systemd-boot: not recorded yet (approvals predate PCR 4 and 9)")
+        else:
+            say("systemd-boot: " + ("as approved" if known == loader_hash else "CHANGED since the last approval"))
+        sb = secure_boot_on()
+        say("Secure Boot: " + {True: "on", False: "OFF", None: "unknown"}[sb])
+        if any(l[0] == c + 1 for l in ap.lines):
+            say("an approval run is not finalized (older approvals are still valid)")
+        rc = 0
+        want = wanted_policies(ukis, fw, nv_name, (c, c + 1), loader_hash)
+        for name in sorted(want):
+            w = want[name]
+            ok = None
+            for g in (c, c + 1):
+                for lg, pol, sig, _n in ap.lines:
+                    if lg == g and pol == w[g]:
+                        ok = t.verify(pol, sig)
+            if ok:
+                say(f"  approved      {name}")
+            else:
+                say(f"  NOT approved  {name}" + ("  (tag does not verify)" if ok is False else ""))
+                rc = 1
+        return rc
+    finally:
+        t.close()
+
+
+# ----------------------------------------------------------------- setup and remove
+def cmd_setup(passfile):
+    """Create the approval key and the counter. Nothing is approved afterwards."""
+    if os.path.exists(CONF):
+        raise Fail(f"{CONF} already exists. Run 'kicoruki-approve remove' first if you really want to start over.")
+    res = subprocess.run(["findmnt", "-no", "FSTYPE", "/"], capture_output=True, text=True)
+    if res.stdout.strip() == "overlay":
+        raise Fail("live mode: nothing would be kept. Run this in a persistent sysmaint session.")
+    nv = NV_DEFAULT
+    if tpm("tpm2_nvreadpublic", nv, check=False).returncode == 0:
+        raise Fail(f"NV index {nv} already exists in the TPM. If it is a leftover of an earlier setup, "
+                   "run 'kicoruki-approve remove'.")
+    print("This passphrase approves kernels, boot images and firmware states. Use five or more random words.")
+    print("It is needed at every kernel or boot image update. There is no way to recover it; if it is")
+    print("lost, 'kicoruki-approve remove' and a new setup of everything that depends on it start over.")
+    p1 = ask_passphrase(passfile, "create the approval key")
+    if len(p1) < MIN_PASSPHRASE:
+        raise Fail(f"passphrase too short (at least {MIN_PASSPHRASE} characters)")
+    if not passfile and ask_passphrase(None, "create the approval key (repeat)") != p1:
+        raise Fail("the two entries differ")
+
+    work = tempfile.mkdtemp(prefix="kicoruki-approve.", dir="/run")
+    w = lambda name: os.path.join(work, name)       # noqa: E731
+    defined = False
+    try:
+        # the key's password: the first 32 hex digits of SHA-256(passphrase), as text (format 3)
+        fd = os.open(w("pass"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(hash_passphrase(p1).hex()[:32].encode())
+        p1 = ""
+        say("creating the approval key")
+        tpm("tpm2_createprimary", "-Q", "-C", "o", "-G", "ecc256:aes128cfb", "-a", PARENT_ATTRS, "-c", w("prim.ctx"))
+        tpm("tpm2_create", "-Q", "-C", w("prim.ctx"), "-G", "hmac", "-p", "file:" + w("pass"),
+            "-a", "sign|fixedtpm|fixedparent|sensitivedataorigin|userwithauth|noda", "-u", w("key.pub"), "-r", w("key.priv"))
+        tpm("tpm2_load", "-Q", "-C", w("prim.ctx"), "-u", w("key.pub"), "-r", w("key.priv"), "-c", w("k.ctx"), "-n", w("key.name"))
+
+        say(f"creating the counter at {nv}")
+        tpm("tpm2_startauthsession", "-S", w("trial.sess"))
+        try:
+            tpm("tpm2_policysecret", "-S", w("trial.sess"), "-c", w("k.ctx"), "-L", w("nvwrite.policy"), "file:" + w("pass"))
+        finally:
+            subprocess.run(["tpm2_flushcontext", w("trial.sess")], capture_output=True)
+        tpm("tpm2_nvdefine", "-Q", nv, "-C", "o", "-s", "8", "-a", "nt=counter|authread|policywrite|no_da", "-L", w("nvwrite.policy"))
+        defined = True
+        tpm("tpm2_startauthsession", "--policy-session", "-S", w("inc.sess"))
+        try:
+            tpm("tpm2_policysecret", "-S", w("inc.sess"), "-c", w("k.ctx"), "file:" + w("pass"))
+            tpm("tpm2_nvincrement", "-C", nv, "-P", "session:" + w("inc.sess"), nv)
+        finally:
+            subprocess.run(["tpm2_flushcontext", w("inc.sess")], capture_output=True)
+
+        # the rule every dependent TPM object gets: "whatever the approval key approved"
+        tpm("tpm2_startauthsession", "-S", w("trial.sess"))
+        try:
+            tpm("tpm2_policyauthorize", "-Q", "-S", w("trial.sess"), "-n", w("key.name"), "-L", w("authorize.policy"))
+        finally:
+            subprocess.run(["tpm2_flushcontext", w("trial.sess")], capture_output=True)
+
+        say("checking that the key stamps and that the TPM checks the stamp")
+        with open(w("probe"), "wb") as f:
+            f.write(sha256(b"kicoruki-approve setup check"))
+        tpm("tpm2_sign", "-Q", "-c", w("k.ctx"), "-g", "sha256", "-p", "file:" + w("pass"), "-o", w("probe.sig"), w("probe"))
+        tpm("tpm2_verifysignature", "-Q", "-c", w("k.ctx"), "-g", "sha256", "-m", w("probe"), "-s", w("probe.sig"), "-t", w("tick"))
+
+        with open(w("nv-index"), "w") as f:
+            f.write(nv + "\n")
+        with open(w("format"), "w") as f:
+            f.write("3\n")
+        os.makedirs(os.path.dirname(CONF), mode=0o755, exist_ok=True)
+        stage = tempfile.mkdtemp(prefix=".approve.", dir=os.path.dirname(CONF))
+        for name in ("key.pub", "key.priv", "key.name", "authorize.policy", "nv-index", "format"):
+            with open(w(name), "rb") as src, open(os.path.join(stage, name), "wb") as dst:
+                dst.write(src.read())
+                dst.flush()
+                os.fsync(dst.fileno())
+            os.chmod(os.path.join(stage, name), 0o600)
+        os.chmod(stage, 0o700)
+        os.rename(stage, CONF)
+        defined = False      # committed: keep the counter
+    finally:
+        if defined:
+            tpm("tpm2_nvundefine", "-Q", "-C", "o", nv, check=False)
+        for name in os.listdir(work):
+            if name == "pass":
+                with open(w(name), "r+b") as f:
+                    f.write(b"\0" * 32)
+            os.unlink(w(name))
+        os.rmdir(work)
+    say(f"done. The approval key is in {CONF} (a TPM-bound blob, useless on another machine).")
+    say("Nothing is approved yet. Next: 'kicoruki-code setup' for the boot code, 'kicoruki-disk' for the disk,")
+    say("then 'kicoruki-build', which has the boot images approved.")
+    return 0
+
+
+def cmd_remove():
+    try:
+        with open(os.path.join(CONF, "nv-index")) as f:
+            nv = f.read().strip()
+    except OSError:
+        nv = NV_DEFAULT
+    print(f"This deletes the counter {nv} and the approval key in {CONF}.")
+    print("Every slip becomes void. The boot code key and the disk secret work only under slips of this")
+    print("key, so the boot code stops and the daily disk passphrase no longer opens the disk: only the")
+    print("recovery key does. Make sure you have it.")
+    try:
+        answer = input("Type REMOVE to continue: ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer != "REMOVE":
+        raise Fail("not removed")
+    if tpm("tpm2_nvreadpublic", nv, check=False).returncode == 0:
+        tpm("tpm2_nvundefine", "-Q", "-C", "o", nv)
+        say(f"deleted the counter {nv}")
+    else:
+        say(f"no counter at {nv}")
+    if os.path.isdir(CONF):
+        for name in os.listdir(CONF):
+            os.unlink(os.path.join(CONF, name))
+        os.rmdir(CONF)
+        say(f"deleted {CONF}")
+    return 0
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] not in ("setup", "remove", "approve", "finalize", "status"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    cmd, rest = argv[1], argv[2:]
+    state = passfile = None
+    loader = LOADER
+    yes = False
+    ukis = []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("--state", "--passphrase-file", "--loader") and i + 1 < len(rest):
+            if a == "--state":
+                state = rest[i + 1]
+            elif a == "--loader":
+                loader = rest[i + 1]
+            else:
+                passfile = rest[i + 1]
+            i += 2
+        elif a == "--yes":
+            yes = True
+            i += 1
+        elif a.startswith("--"):
+            print(f"unknown option {a}", file=sys.stderr)
+            return 2
+        else:
+            ukis.append(a)
+            i += 1
+    passfile = passfile or os.environ.get("KICORUKI_APPROVE_PASSPHRASE_FILE") or None
+    if not state and cmd not in ("setup", "remove"):
+        print("--state FILE is required", file=sys.stderr)
+        return 2
+    if os.geteuid() != 0:
+        print("kicoruki-approve: ERROR: run as root", file=sys.stderr)
+        return 1
+    os.umask(0o077)
+    try:
+        if cmd == "setup":
+            return cmd_setup(passfile)
+        if cmd == "remove":
+            return cmd_remove()
+        if cmd == "approve":
+            return cmd_approve(state, ukis, passfile, yes, loader)
+        if cmd == "finalize":
+            return cmd_finalize(state, passfile)
+        return cmd_status(state, ukis, loader)
+    except Fail as e:
+        print(f"kicoruki-approve: ERROR: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nkicoruki-approve: ERROR: interrupted", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

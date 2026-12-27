@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kicoruki <kicoruki@localhost>
+Date: Fri, 25 Dec 2026 22:30:00 +0000
+Subject: [PATCH] UefiPayloadPkg: Leave the time and date page out of the setup
+ menu
+
+TimeDateSettingsDxe adds a setup page that sets the real-time clock.
+Anyone at the keyboard can use it, and the clock decides which
+time-based code a measured boot shows before the disk passphrase is
+typed. Do not build the driver into the payload. 
+
+The OS still can set the clock.
+---
+ UefiPayloadPkg/UefiPayloadPkg.dsc | 1 -
+ UefiPayloadPkg/UefiPayloadPkg.fdf | 1 -
+ 2 files changed, 2 deletions(-)
+
+diff --git a/UefiPayloadPkg/UefiPayloadPkg.dsc b/UefiPayloadPkg/UefiPayloadPkg.dsc
+index b2b0846..862141e 100644
+--- a/UefiPayloadPkg/UefiPayloadPkg.dsc
++++ b/UefiPayloadPkg/UefiPayloadPkg.dsc
+@@ -1314,7 +1314,6 @@
+   }
+ !endif
+ !endif
+-  MdeModulePkg/Universal/TimeDateSettingsDxe/TimeDateSettingsDxe.inf
+   MdeModulePkg/Universal/PlatformDriOverrideDxe/PlatformDriOverrideDxe.inf
+   MdeModulePkg/Universal/EbcDxe/EbcDxe.inf
+ 
+diff --git a/UefiPayloadPkg/UefiPayloadPkg.fdf b/UefiPayloadPkg/UefiPayloadPkg.fdf
+index 9c6ad64..2f8c253 100644
+--- a/UefiPayloadPkg/UefiPayloadPkg.fdf
++++ b/UefiPayloadPkg/UefiPayloadPkg.fdf
+@@ -347,7 +347,6 @@ INF LvglPkg/LvglSetupDxe/LvglSetupDxe.inf
+ !else
+ INF MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
+ !endif
+-INF MdeModulePkg/Universal/TimeDateSettingsDxe/TimeDateSettingsDxe.inf
+ INF MdeModulePkg/Universal/EbcDxe/EbcDxe.inf
+ INF UefiPayloadPkg/BlSupportDxe/BlSupportDxe.inf
+ INF UefiPayloadPkg/EcAcpiBatteryStatusDxe/EcAcpiBatteryStatusDxe.inf
